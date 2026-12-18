@@ -673,6 +673,7 @@ def sandboxed_envelope_command(args: Any) -> list[str]:  # noqa: C901
         state_root=Path(state_root) if isinstance(state_root, str) else None,
         source_root=Path(source_root) if isinstance(source_root, str) else None,
     )
+    publication_cwd = credential_fd is not None
     if git_metadata and (root / ".git").is_file():
         raise RuntimeError(
             "linked worktree publication requires a scoped Git metadata projection; "
@@ -684,7 +685,7 @@ def sandboxed_envelope_command(args: Any) -> list[str]:  # noqa: C901
         helper = envelope_scope_path(Path(state_root), "tools/credential_exec.py")
         mounts.append(("state/tools/credential_exec.py", helper, "--ro-bind"))
     targets = {Path("/worktree")}
-    if isinstance(state_root, str):
+    if publication_cwd:
         targets.add(Path("/worktree/product"))
     for relative, _candidate, _flag in mounts:
         targets.update(
@@ -726,7 +727,7 @@ def sandboxed_envelope_command(args: Any) -> list[str]:  # noqa: C901
             for relative, candidate, flag in mounts
         ],
         "network": bool(getattr(args, "_envelope_network", False)),
-        "cwd": "/worktree/product" if isinstance(state_root, str) else "/worktree",
+        "cwd": "/worktree/product" if publication_cwd else "/worktree",
     }
     launcher = (
         "import sys; sys.path.insert(0, sys.argv[1]); "

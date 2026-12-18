@@ -189,9 +189,17 @@ Execution envelopes are offline by default. A version-2 envelope may explicitly 
 `git_metadata` and `network` capabilities, but only `git-publication` may use them. The network
 capability also requires the invocation flag `--authorize-external-side-effects`; the sandbox then
 mounts only the admitted worktree metadata (`.git`) read-only and shares the caller's network.
-Git publication runs from `/worktree/product` for root-qualified envelopes. Linked worktrees are
-rejected for Git publication because their shared Git directory contains other worktrees and cannot
-be mounted without widening access. Use a separate clone until scoped metadata projection is supported.
+Credential-helper publication runs from `/worktree/product`; other commands retain `/worktree` as
+their working directory, including legacy unqualified paths. Linked worktrees are rejected for Git
+publication because their shared Git directory contains other worktrees and cannot be mounted without
+widening access. Scoped linked-worktree publication is tracked by issue 1331.
+
+For a task not yet bound to a worktree, create an independent clone as a direct child of the configured
+`projects_root`, check out the intended task branch and exact reviewed commit, claim the task, then
+use `bind-worktree` with that clone directory name, branch, owner, and current task revision. Bind a
+matching execution envelope afterwards. Existing worktree bindings cannot be replaced by `bind-worktree`;
+do not edit task metadata or repoint its directory. Instead coordinate a new publication task bound to
+the independent clone, and preserve the original task and its evidence until normal closeout.
 Version-1 envelopes and all read, test, and source-write commands retain the isolated network-denied
 behavior. Missing, partial, or ambiguous capability declarations fail closed.
 

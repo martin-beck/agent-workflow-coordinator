@@ -211,7 +211,7 @@ class ExecutionSandboxTests(unittest.TestCase):
             descriptor = os.open(product, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 args = argparse.Namespace(
-                    command=["sh", "-c", "cat marker ../state/marker ../source/marker"],
+                    command=["sh", "-c", "cat product/marker state/marker source/marker"],
                     _envelope_worktree=str(product),
                     _envelope_worktree_fd=descriptor,
                     _envelope_state_root=str(state),
@@ -231,6 +231,41 @@ class ExecutionSandboxTests(unittest.TestCase):
                 self.assertEqual(b"productstatesource", result.stdout)
             finally:
                 os.close(descriptor)
+
+    def test_existing_unqualified_scopes_keep_worktree_cwd_across_classes(self) -> None:
+        with TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root, state = base / "product", base / "state"
+            root.mkdir()
+            state.mkdir()
+            (root / "tools").mkdir()
+            (root / "tools" / "item").write_text("visible", encoding="utf-8")
+            (root / "out").mkdir()
+            (root / ".git").mkdir()
+            for command_class in ("read", "test", "source-write", "git-publication"):
+                with self.subTest(command_class=command_class):
+                    writable = command_class in {"source-write", "git-publication"}
+                    command = "test -r tools/item"
+                    if writable:
+                        command += "; echo ok > out/result"
+                    args = argparse.Namespace(
+                        command=["sh", "-c", command],
+                        command_class=command_class,
+                        _envelope_worktree=str(root),
+                        _envelope_state_root=str(state),
+                        _envelope_read_scope=["tools"],
+                        _envelope_write_scope=["out"] if writable else [],
+                        _envelope_git_metadata=command_class == "git-publication",
+                    )
+                    result = subprocess.run(  # noqa: S603
+                        sandboxed_envelope_command(args),
+                        capture_output=True,
+                        check=False,
+                        timeout=15,
+                    )
+                    self.assertEqual(0, result.returncode, result.stderr.decode())
+                    if writable:
+                        self.assertEqual("ok\n", (root / "out" / "result").read_text())
 
     @unittest.skipUnless(shutil.which("openssl"), "openssl is required for local TLS")
     def test_publication_git_https_uses_fd_credentials_in_real_sandbox(self) -> None:
