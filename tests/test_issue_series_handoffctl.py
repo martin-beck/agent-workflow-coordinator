@@ -132,6 +132,21 @@ class IssueSeriesHandoffTest(unittest.TestCase):
         )
         return cast(Path, path)
 
+    def provision_series_barrier(self) -> None:
+        paths = {
+            "CONTROL_DATABASE": "coordinator.control.sqlite3",
+            "AUTHORITY_MARKER": "coordinator.authority-marker.json",
+            "AUTHORITY_LIFECYCLE": "coordinator.authority-lifecycle.json",
+            "AUTHORITY_LOCK": "coordinator.authority.lock",
+            "CONTROL_BINDING": "coordinator.control-binding.json",
+            "CONTROL_LOCK": ".coordinator.control.sqlite3.lock",
+        }
+        for name, filename in paths.items():
+            replacement = patch.object(CORE, name, CORE.RUNTIME / filename)
+            replacement.start()
+            self.addCleanup(replacement.stop)
+        CORE.provision_sqlite_barrier()
+
     def test_issue_series_create_is_atomic_and_stale_fenced(self) -> None:
         self.make_task()
         manifest = self.issue_series_manifest()
@@ -469,6 +484,7 @@ class IssueSeriesHandoffTest(unittest.TestCase):
                 }
             )
         )
+        self.provision_series_barrier()
         manifest = self.issue_series_manifest()
         args = argparse.Namespace(
             manifest=manifest,
@@ -494,6 +510,39 @@ class IssueSeriesHandoffTest(unittest.TestCase):
             connection.close()
         self.assertTrue(list((self.root / "issue-series").glob("*.json")))
 
+    def test_provisioned_sqlite_rejects_stale_and_unowned_guards(self) -> None:
+        self.make_task()
+        CORE.DATABASE.parent.mkdir()
+        CORE.create_database(
+            CORE.DATABASE,
+            CORE.project_binding(),
+            CORE.git_tasks(),
+            imported_at="2026-10-12T00:00:00+00:00",
+            source_backend="git",
+            source_checkpoint="a" * 40,
+        )
+        CORE.BACKEND_CONFIG.write_text(
+            json.dumps({"schema_version": 1, "project_id": project_uuid("1"), "backend": "sqlite"})
+        )
+        self.provision_series_barrier()
+        manifest = self.issue_series_manifest()
+        with self.assertRaisesRegex(RuntimeError, "STALE_STATE"):
+            CORE.cmd_issue_series_create(
+                argparse.Namespace(manifest=manifest, expected_state_digest="sha256:" + "b" * 64)
+            )
+        with CORE.locked() as guard:
+            backend = CORE.mutating_sqlite_backend(guard)
+        with self.assertRaisesRegex(CORE.LockOwnershipError, "inactive"), backend.transaction():
+            self.fail("an inactive guard cannot authorize mutation")
+        with CORE.locked(exclusive=False) as shared:
+            backend = CORE.mutating_sqlite_backend(shared)
+            with (
+                self.assertRaisesRegex(CORE.LockOwnershipError, "not exclusive"),
+                backend.transaction(),
+            ):
+                self.fail("a shared guard cannot authorize mutation")
+        self.assertEqual({"AR-0001"}, {meta["id"] for _, meta, _ in CORE.all_tasks()})
+
     def test_sqlite_publication_exports_the_same_local_receipt_projection(self) -> None:
         self.make_task()
         CORE.DATABASE.parent.mkdir()
@@ -508,6 +557,7 @@ class IssueSeriesHandoffTest(unittest.TestCase):
         CORE.BACKEND_CONFIG.write_text(
             json.dumps({"schema_version": 1, "project_id": project_uuid("1"), "backend": "sqlite"})
         )
+        self.provision_series_barrier()
         manifest = self.issue_series_manifest()
         CORE.cmd_issue_series_create(
             argparse.Namespace(
@@ -634,6 +684,7 @@ class IssueSeriesHandoffTest(unittest.TestCase):
                 }
             )
         )
+        self.provision_series_barrier()
         manifest = self.issue_series_manifest()
         install_secondary_controller()
         digest = CORE.issue_series_state_digest(CORE.all_tasks())

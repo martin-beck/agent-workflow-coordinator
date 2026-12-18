@@ -341,7 +341,9 @@ class IssueSeriesServiceCoverageTests(unittest.TestCase):
             patch.object(service, "StorageCommittedError", RuntimeError, create=True),
             self.assertRaisesRegex(RuntimeError, "SQLITE_COMMITTED_EXPORT_FAILED"),
         ):
-            service.create_sqlite_issue_series(receipt, [], cast(EvidencePolicy, object()))
+            service.create_sqlite_issue_series(
+                receipt, [], cast(EvidencePolicy, object()), cast(Any, object())
+            )
         with (
             patch.object(service, "locked", return_value=MagicMock(), create=True),
             patch.object(
@@ -486,8 +488,10 @@ class IssueSeriesServiceCoverageTests(unittest.TestCase):
             patch.object(service, "mutating_sqlite_backend", return_value=backend, create=True),
             patch.object(service, "write_sqlite_projections", create=True) as projections,
         ):
-            service._record_issue_series_publication(REPOSITORY, 42, record)
-            service._record_issue_series_publication(REPOSITORY, 42, record, resolve=True)
+            service._record_issue_series_publication(REPOSITORY, 42, record, cast(Any, object()))
+            service._record_issue_series_publication(
+                REPOSITORY, 42, record, cast(Any, object()), resolve=True
+            )
         backend.record_issue_series_publication.assert_called_once_with(REPOSITORY, 42, record)
         backend.resolve_issue_series_publication.assert_called_once_with(REPOSITORY, 42, record)
         self.assertEqual(2, projections.call_count)
@@ -497,8 +501,10 @@ class IssueSeriesServiceCoverageTests(unittest.TestCase):
             patch.object(service, "_git_record_issue_series_publication") as reserve,
             patch.object(service, "_git_resolve_issue_series_publication") as resolve,
         ):
-            service._record_issue_series_publication(REPOSITORY, 42, record)
-            service._record_issue_series_publication(REPOSITORY, 42, record, resolve=True)
+            service._record_issue_series_publication(REPOSITORY, 42, record, cast(Any, object()))
+            service._record_issue_series_publication(
+                REPOSITORY, 42, record, cast(Any, object()), resolve=True
+            )
         reserve.assert_called_once_with(record)
         resolve.assert_called_once_with(record)
 
