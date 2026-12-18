@@ -1653,7 +1653,7 @@ class HandoffTest(unittest.TestCase):
             CORE._owned_lock(guard)
 
     def test_owned_lock_rejects_forged_and_subclassed_guards(self) -> None:
-        class FakeGuard(CORE.CoordinatorLockGuard):
+        class FakeGuard(CORE.CoordinatorLockGuard):  # type: ignore[misc]
             def assert_owned(self) -> None:
                 pass
 
