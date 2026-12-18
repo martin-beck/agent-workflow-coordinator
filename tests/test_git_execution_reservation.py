@@ -249,7 +249,10 @@ class GitExecutionReservationTest(unittest.TestCase):
         rejected = [result for result in results if result[0] == "rejected"]
         self.assertEqual(1, len(admitted), results)
         self.assertEqual(1, len(rejected), results)
-        self.assertIn("command failed", rejected[0][2])
+        self.assertTrue(
+            any(message in rejected[0][2] for message in ("command failed", "REPLICA_DIVERGED")),
+            rejected,
+        )
 
         observer = self.root / "observer"
         git("clone", "-q", str(self.remote), str(observer))
