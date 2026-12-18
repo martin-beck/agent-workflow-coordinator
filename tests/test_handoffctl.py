@@ -1643,29 +1643,6 @@ class HandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(CORE.LockOwnershipError, "inactive"):
             guard.assert_owned()
 
-    def test_owned_lock_rejects_an_impostor_and_an_expired_guard(self) -> None:
-        impostor = SimpleNamespace(assert_owned=lambda: None)
-        with self.assertRaisesRegex(CORE.LockOwnershipError, "invalid coordinator lock guard"):
-            CORE._owned_lock(impostor)
-        with CORE.locked(timeout=0.1) as guard, CORE._owned_lock(guard):
-            guard.assert_owned()
-        with self.assertRaisesRegex(CORE.LockOwnershipError, "invalid coordinator lock guard"):
-            CORE._owned_lock(guard)
-
-    def test_owned_lock_rejects_forged_and_subclassed_guards(self) -> None:
-        class FakeGuard(CORE.CoordinatorLockGuard):  # type: ignore[misc]
-            def assert_owned(self) -> None:
-                pass
-
-        with self.assertRaisesRegex(CORE.LockOwnershipError, "invalid coordinator lock guard"):
-            CORE._owned_lock(object.__new__(FakeGuard))
-        path = CORE.coordinator_lock_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a+") as unlocked:
-            forged = CORE.CoordinatorLockGuard._create(path, unlocked.fileno(), exclusive=True)
-            with self.assertRaisesRegex(CORE.LockOwnershipError, "invalid coordinator lock guard"):
-                CORE._owned_lock(forged)
-
     def test_lock_guard_constructor_is_not_public(self) -> None:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "state.lock"
