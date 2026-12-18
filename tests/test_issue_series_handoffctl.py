@@ -12,6 +12,7 @@ import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -532,7 +533,10 @@ class IssueSeriesHandoffTest(unittest.TestCase):
             )
         with CORE.locked() as guard:
             backend = CORE.mutating_sqlite_backend(guard)
-        with self.assertRaisesRegex(CORE.LockOwnershipError, "inactive"), backend.transaction():
+        with (
+            self.assertRaisesRegex(CORE.LockOwnershipError, "invalid coordinator lock guard"),
+            backend.transaction(),
+        ):
             self.fail("an inactive guard cannot authorize mutation")
         with CORE.locked(exclusive=False) as shared:
             backend = CORE.mutating_sqlite_backend(shared)
@@ -542,6 +546,28 @@ class IssueSeriesHandoffTest(unittest.TestCase):
             ):
                 self.fail("a shared guard cannot authorize mutation")
         self.assertEqual({"AR-0001"}, {meta["id"] for _, meta, _ in CORE.all_tasks()})
+
+    def test_owned_lock_rejects_invalid_guards(self) -> None:
+        impostor = SimpleNamespace(assert_owned=lambda: None)
+        with self.assertRaisesRegex(CORE.LockOwnershipError, "invalid coordinator lock guard"):
+            CORE._owned_lock(impostor)
+        with CORE.locked(timeout=0.1) as guard, CORE._owned_lock(guard):
+            guard.assert_owned()
+        with self.assertRaisesRegex(CORE.LockOwnershipError, "invalid coordinator lock guard"):
+            CORE._owned_lock(guard)
+
+        class FakeGuard(CORE.CoordinatorLockGuard):  # type: ignore[misc]
+            def assert_owned(self) -> None:
+                pass
+
+        with self.assertRaisesRegex(CORE.LockOwnershipError, "invalid coordinator lock guard"):
+            CORE._owned_lock(object.__new__(FakeGuard))
+        path = CORE.coordinator_lock_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a+") as unlocked:
+            forged = CORE.CoordinatorLockGuard._create(path, unlocked.fileno(), exclusive=True)
+            with self.assertRaisesRegex(CORE.LockOwnershipError, "invalid coordinator lock guard"):
+                CORE._owned_lock(forged)
 
     def test_sqlite_publication_exports_the_same_local_receipt_projection(self) -> None:
         self.make_task()

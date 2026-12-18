@@ -707,8 +707,13 @@ class CoordinatorLockGuard(_LockGuard):
 
 
 def _owned_lock(guard: CoordinatorLockGuard) -> contextlib.AbstractContextManager[object]:
+    if type(guard) is not CoordinatorLockGuard or guard not in _ACTIVE_LOCK_GUARDS:
+        raise LockOwnershipError("invalid coordinator lock guard")
     guard.assert_owned()
     return contextlib.nullcontext(guard)
+
+
+_ACTIVE_LOCK_GUARDS: set[CoordinatorLockGuard] = set()
 
 
 class SubprocessTimeoutError(RuntimeError):
@@ -904,10 +909,12 @@ def locked(
                 time.sleep(min(LOCK_POLL_SECONDS, remaining))
         acquired = time.monotonic() if tracing else started
         guard = CoordinatorLockGuard._create(lock_path, fd, exclusive=exclusive)
+        _ACTIVE_LOCK_GUARDS.add(guard)
         yield guard
     finally:
         metric: tuple[str, str, float, float] | None = None
         if "guard" in locals():
+            _ACTIVE_LOCK_GUARDS.discard(guard)
             if tracing:
                 metric = (
                     phase,
