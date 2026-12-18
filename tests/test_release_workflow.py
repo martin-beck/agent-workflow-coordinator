@@ -45,3 +45,15 @@ def test_release_workflow_accepts_one_bounded_transient_transition_without_dirty
     assert 'TRANSITION_WORKSPACE="$RUNNER_TEMP/release-clone"' in WORKFLOW
     assert '--workspace "$TRANSITION_WORKSPACE" --candidate' in WORKFLOW
     assert 'if [[ -n "$(git status --porcelain=v1)" ]]; then' in WORKFLOW
+
+
+def test_fresh_clone_installs_locked_dependencies_before_validation() -> None:
+    fresh_clone = WORKFLOW.split("- name: Revalidate from a fresh clone", 1)[1].split(
+        "- name: Prepare release tag command", 1
+    )[0]
+    clone = fresh_clone.index("git clone --no-local --no-hardlinks")
+    install = fresh_clone.index(
+        'uv sync --directory "$RUNNER_TEMP/release-clone" --locked --only-group quality'
+    )
+    validate = fresh_clone.index("python -m tools.verify_release_identity")
+    assert clone < install < validate
