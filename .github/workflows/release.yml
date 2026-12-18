@@ -72,6 +72,7 @@ jobs:
       - name: Revalidate from a fresh clone
         run: |
           git clone --no-local --no-hardlinks "$GITHUB_WORKSPACE" "$RUNNER_TEMP/release-clone"
+          uv sync --directory "$RUNNER_TEMP/release-clone" --locked --only-group quality
           if [[ "$TRANSITION_MODE" == path ]]; then
             TRANSITION="$RUNNER_TEMP/release-clone/$TRANSITION_PATH"
             TRANSITION_WORKSPACE="$RUNNER_TEMP/release-clone"

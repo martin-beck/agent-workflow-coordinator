@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.17 - 2026-12-18
+
+- Fix SQLite issue-series creation and publication with a provisioned mutation
+  fence by reusing the owned coordinator lock without weakening lock ordering.
+- Align release and runtime versions and keep the vendored runtime below the
+  coordinator state-file size limit.
+
 ## 0.7.15 - 2026-10-15
 
 - Admit only the exact `repair-predicate-ledger` transition past stale historical

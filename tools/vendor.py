@@ -21,6 +21,7 @@ RETIRED_DESTINATIONS = ("formal/handoffctl/HandoffctlPR.cfg",)
 SOURCE_FILES: tuple[tuple[str, str], ...] = (
     ("tools/handoffctl", "tools/handoffctl"),
     ("tools/handoffctl.py", "tools/handoffctl.py"),
+    ("tools/coordinator_lock_guard.py", "tools/coordinator_lock_guard.py"),
     ("tools/execution_abandonment.py", "tools/execution_abandonment.py"),
     ("tools/execution_lifecycle.py", "tools/execution_lifecycle.py"),
     ("tools/legacy_binding_repair.py", "tools/legacy_binding_repair.py"),

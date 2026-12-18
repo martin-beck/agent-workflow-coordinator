@@ -24,7 +24,6 @@ import stat
 import subprocess
 import tempfile
 import textwrap
-import threading
 import time
 import uuid
 from collections import Counter
@@ -375,7 +374,7 @@ def short_title_errors(path: Path, task_id: str, value: object) -> list[str]:
     return []
 
 
-COORDINATOR_VERSION = "0.7.15"
+COORDINATOR_VERSION = "0.7.17"
 DEFAULT_PROJECT_SETTINGS: Meta = {
     "schema_version": 1,
     "project_id": "00000000-0000-4000-8000-000000000000",
@@ -494,7 +493,9 @@ def storage_backend() -> Backend:
     return SQLiteBackend(DATABASE, project_binding(), TASKS)
 
 
-def mutating_sqlite_backend() -> SQLiteBackend:
+def mutating_sqlite_backend(
+    common_guard: "CoordinatorLockGuard | None" = None,
+) -> SQLiteBackend:
     if not all(
         path.exists()
         for path in (
@@ -530,7 +531,7 @@ def mutating_sqlite_backend() -> SQLiteBackend:
         binding,
         TASKS,
         fence,
-        locked,
+        locked if common_guard is None else lambda: _owned_lock(common_guard),
         admitted.identity,
     )
 
@@ -682,64 +683,32 @@ class LockOwnershipError(RuntimeError):
     pass
 
 
-class CoordinatorLockGuard:
-    __slots__ = (
-        "_active",
-        "_exclusive",
-        "_fd",
-        "_identity",
-        "_owner_pid",
-        "_owner_thread",
-        "_path",
-        "_path_identity",
-    )
+if __package__:
+    from .coordinator_lock_guard import CoordinatorLockGuard as _LockGuard
+else:
+    from coordinator_lock_guard import CoordinatorLockGuard as _LockGuard  # type: ignore[import-not-found,no-redef]  # noqa: I001
 
+
+class CoordinatorLockGuard(_LockGuard):
     def __init__(self, path: Path, fd: int, *, exclusive: bool, _creation_token: object) -> None:
-        if _creation_token is not _GUARD_CREATION_TOKEN:
-            raise TypeError("CoordinatorLockGuard construction is private")
-        status = path.stat()
-        self._fd = fd
-        self._identity = (status.st_dev, status.st_ino)
-        self._path_identity = (status.st_dev, status.st_ino)
-        self._exclusive = exclusive
-        self._owner_pid = os.getpid()
-        self._owner_thread = threading.get_ident()
-        self._path = path.resolve()
-        self._active = True
+        super().__init__(
+            path,
+            fd,
+            exclusive=exclusive,
+            permit=_creation_token,
+            expected_permit=_GUARD_CREATION_TOKEN,
+            lock_path=lambda: coordinator_lock_path(),
+            error=LockOwnershipError,
+        )
 
     @classmethod
     def _create(cls, path: Path, fd: int, *, exclusive: bool) -> "CoordinatorLockGuard":
         return cls(path, fd, exclusive=exclusive, _creation_token=_GUARD_CREATION_TOKEN)
 
-    @property
-    def path(self) -> Path:
-        return self._path
 
-    def assert_owned(self) -> None:
-        if not self._active:
-            raise LockOwnershipError("coordinator lock guard is inactive")
-        if not self._exclusive:
-            raise LockOwnershipError("coordinator lock guard is not exclusive")
-        if self._owner_pid != os.getpid() or self._owner_thread != threading.get_ident():
-            raise LockOwnershipError("coordinator lock guard has a different owner")
-        try:
-            status = os.fstat(self._fd)
-        except OSError as error:
-            raise LockOwnershipError("coordinator lock guard descriptor is unavailable") from error
-        if (status.st_dev, status.st_ino) != self._identity:
-            raise LockOwnershipError("coordinator lock guard descriptor identity changed")
-        current_path = coordinator_lock_path().resolve()
-        if self._path != current_path:
-            raise LockOwnershipError("coordinator lock guard path changed")
-        try:
-            path_status = current_path.stat()
-        except OSError as error:
-            raise LockOwnershipError("coordinator lock guard path is unavailable") from error
-        if (path_status.st_dev, path_status.st_ino) != self._path_identity:
-            raise LockOwnershipError("coordinator lock guard path identity changed")
-
-    def _invalidate(self) -> None:
-        self._active = False
+def _owned_lock(guard: CoordinatorLockGuard) -> contextlib.AbstractContextManager[object]:
+    guard.assert_owned()
+    return contextlib.nullcontext(guard)
 
 
 class SubprocessTimeoutError(RuntimeError):
