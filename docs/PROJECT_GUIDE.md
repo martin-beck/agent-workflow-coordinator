@@ -190,7 +190,9 @@ Execution envelopes are offline by default. A version-2 envelope may explicitly 
 capability also requires the invocation flag `--authorize-external-side-effects`; the sandbox then
 mounts only the admitted worktree metadata (`.git`) read-only and shares the caller's network.
 Credential-helper publication runs from `/worktree/product`; other commands retain `/worktree` as
-their working directory, including legacy unqualified paths. Linked worktrees are rejected for Git
+their working directory, including legacy unqualified paths. In credential-helper publication,
+unqualified product scopes are mounted relative to that product working directory; explicitly
+qualified state and source scopes remain at their respective roots. Linked worktrees are rejected for Git
 publication because their shared Git directory contains other worktrees and cannot be mounted without
 widening access. Scoped linked-worktree publication is tracked by issue 1331.
 

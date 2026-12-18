@@ -66,6 +66,31 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
             mounts = envelope_sandbox_mounts(root, [], [], git_metadata=True)
             self.assertEqual((".git", root / ".git", "--ro-bind"), mounts[0])
 
+    def test_publication_scope_roots_preserve_explicit_selectors(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("tools", "state", "source"):
+                (root / name).mkdir()
+            (root / "state" / "tasks").mkdir()
+            (root / "source" / "vendor").mkdir()
+            scopes = ["tools", "state:tasks", "source:vendor"]
+            regular = envelope_sandbox_mounts(
+                root, scopes, [], state_root=root / "state", source_root=root / "source"
+            )
+            publication = envelope_sandbox_mounts(
+                root,
+                scopes,
+                [],
+                state_root=root / "state",
+                source_root=root / "source",
+                product_rooted=True,
+            )
+            self.assertEqual(["tools", "state/tasks", "source/vendor"], [m[0] for m in regular])
+            self.assertEqual(
+                ["product/tools", "state/tasks", "source/vendor"], [m[0] for m in publication]
+            )
+            self.assertEqual([m[1:] for m in regular], [m[1:] for m in publication])
+
     def test_credential_fd_is_preserved_only_for_publication_helper(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -462,8 +487,8 @@ class ExecutionSandboxTests(unittest.TestCase):
                     command_class="git-publication",
                     credential_fd=read_fd,
                     _envelope_worktree=str(root),
-                    _envelope_write_scope=["product:results"],
-                    _envelope_read_scope=["product:tools"],
+                    _envelope_write_scope=["results"],
+                    _envelope_read_scope=["tools"],
                     _envelope_network=True,
                     _envelope_state_root=str(root),
                 )
@@ -479,6 +504,40 @@ class ExecutionSandboxTests(unittest.TestCase):
                 self.assertNotIn(b"fixture-value", result.stdout + result.stderr)
                 self.assertEqual("ok", (root / "results" / "completed").read_text())
                 (root / "results" / "completed").unlink()
+                (root / "unadmitted").mkdir()
+                blocked_read, blocked_write = os.pipe()
+                try:
+                    os.write(blocked_write, b"fixture-value\n")
+                    os.close(blocked_write)
+                    blocked_write = -1
+                    args.credential_fd = blocked_read
+                    args.command = [
+                        "/worktree/state/tools/credential_exec.py",
+                        "--credential-fd",
+                        str(blocked_read),
+                        "sh",
+                        "-c",
+                        "touch unadmitted/blocked",
+                    ]
+                    blocked = sandboxed_envelope_command(args)
+                    payload = json.loads(blocked[4])
+                    payload["command"].extend(
+                        ["--setenv", "PATH", "/worktree/product/tools:/usr/bin"]
+                    )
+                    blocked[4] = json.dumps(payload)
+                    result = subprocess.run(  # noqa: S603
+                        blocked,
+                        check=False,
+                        pass_fds=(blocked_read,),
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertFalse((root / "unadmitted" / "blocked").exists())
+                finally:
+                    os.close(blocked_read)
+                    if blocked_write >= 0:
+                        os.close(blocked_write)
                 bad_read, bad_write = os.pipe()
                 try:
                     os.write(bad_write, b"incorrect\n")

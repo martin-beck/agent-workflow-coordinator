@@ -665,6 +665,7 @@ def sandboxed_envelope_command(args: Any) -> list[str]:  # noqa: C901
         raise RuntimeError("execution envelope sandbox requires bubblewrap (bwrap)")
     root = Path(worktree).absolute()
     root_fd = getattr(args, "_envelope_worktree_fd", None)
+    publication_cwd = credential_fd is not None
     mounts = envelope_sandbox_mounts(
         root,
         read_scope,
@@ -672,8 +673,8 @@ def sandboxed_envelope_command(args: Any) -> list[str]:  # noqa: C901
         git_metadata=git_metadata,
         state_root=Path(state_root) if isinstance(state_root, str) else None,
         source_root=Path(source_root) if isinstance(source_root, str) else None,
+        product_rooted=publication_cwd,
     )
-    publication_cwd = credential_fd is not None
     if git_metadata and (root / ".git").is_file():
         raise RuntimeError(
             "linked worktree publication requires a scoped Git metadata projection; "
@@ -752,6 +753,7 @@ def envelope_sandbox_mounts(
     git_metadata: bool = False,
     state_root: Path | None = None,
     source_root: Path | None = None,
+    product_rooted: bool = False,
 ) -> list[tuple[str, Path, str]]:
     """Return read-only and writable project mounts for one envelope execution."""
     roots = {"product": root}
@@ -771,7 +773,11 @@ def envelope_sandbox_mounts(
             relative = "."
         if root_name not in roots:
             raise RuntimeError("execution envelope path scope has an unavailable root")
-        destination = f"{root_name}/{relative}" if separator or selector_root else relative
+        destination = (
+            f"{root_name}/{relative}"
+            if separator or selector_root or (root_name == "product" and product_rooted)
+            else relative
+        )
         source = (
             roots[root_name] if relative == "." else envelope_scope_path(roots[root_name], relative)
         )
