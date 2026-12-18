@@ -327,9 +327,9 @@ def replace_bound(meta: dict[str, Any], args: Any, root: Path, replaced_at: str)
         prior = old["command_classes"].get(name, {"allowed": False})
         if rule.get("allowed") and not prior.get("allowed", False):
             raise RuntimeError("replace-envelope cannot widen command classes")
-        if rule.get("timeout_seconds", 0) > prior.get(
-            "timeout_seconds", rule.get("timeout_seconds", 0)
-        ):
+        prior_timeout = prior.get("timeout_seconds")
+        next_timeout = rule.get("timeout_seconds")
+        if prior_timeout is not None and (next_timeout is None or next_timeout > prior_timeout):
             raise RuntimeError("replace-envelope cannot widen command timeout")
     for name, rule in envelope.get("capabilities", {}).items():
         if rule.get("allowed") and not old.get("capabilities", {}).get(name, {}).get(
