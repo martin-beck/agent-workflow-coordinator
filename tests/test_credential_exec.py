@@ -4,15 +4,22 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from tools import credential_exec
+from tools import credential_exec, credential_handoff
 
 
 class CredentialExecTests(unittest.TestCase):
+    def test_missing_worktree_descriptor_fails_closed(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "bound worktree descriptor"):
+            credential_handoff.run_envelope_subprocess(
+                ["true"], 10, argparse.Namespace(credential_fd=3)
+            )
+
     def test_rejects_missing_command_without_reading_credentials(self) -> None:
         with self.assertRaises(SystemExit):
             credential_exec.main(["--credential-fd", "9"])

@@ -194,7 +194,7 @@ behavior. Missing, partial, or ambiguous capability declarations fail closed.
 
 For hosted publication that needs GitHub authentication, `handoffctl run` may preserve one inherited
 credential descriptor with `--credential-fd N`. The command must enter through
-`tools/credential_exec.py`; that helper feeds the descriptor directly to `gh auth login --with-token`
+`/worktree/state/tools/credential_exec.py`; that vendored helper feeds the descriptor directly to `gh auth login --with-token`
 inside the ephemeral sandbox and then execs the requested publication command. The descriptor number
 and command argv are recorded, but credential bytes never enter argv, environment, task records,
 evidence, or subprocess output. The option is rejected for every command class except authorized

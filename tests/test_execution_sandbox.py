@@ -5,10 +5,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import http.server
 import json
 import os
 import shutil
+import ssl
 import subprocess
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -58,7 +62,7 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
         self.assertNotIn("--unshare-net", shared)
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / ".git").write_text("gitdir: metadata", encoding="utf-8")
+            (root / ".git").mkdir()
             mounts = envelope_sandbox_mounts(root, [], [], git_metadata=True)
             self.assertEqual((".git", root / ".git", "--ro-bind"), mounts[0])
 
@@ -70,7 +74,7 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
             (root / "tasks").mkdir()
             (root / ".git").mkdir()
             args = argparse.Namespace(
-                command=["tools/credential_exec.py", "--credential-fd", "9", "gh", "pr", "merge"],
+                command=["/worktree/state/tools/credential_exec.py", "--credential-fd", "9", "gh"],
                 command_class="git-publication",
                 credential_fd=9,
                 _envelope_worktree=str(root),
@@ -78,6 +82,7 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
                 _envelope_read_scope=["tools/credential_exec.py"],
                 _envelope_git_metadata=True,
                 _envelope_network=True,
+                _envelope_state_root=str(root),
             )
             with patch("tools.execution_envelope.shutil.which", return_value="bwrap"):
                 command = sandboxed_envelope_command(args)
@@ -87,7 +92,7 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
 
     def test_credential_fd_rejects_non_publication_commands(self) -> None:
         args = argparse.Namespace(
-            command=["tools/credential_exec.py", "--credential-fd", "9", "true"],
+            command=["/worktree/state/tools/credential_exec.py", "--credential-fd", "9", "true"],
             command_class="test",
             credential_fd=9,
             _envelope_worktree="/worktree",
@@ -103,7 +108,7 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "authorized execution envelope"):
             sandboxed_envelope_command(argparse.Namespace(command=["true"], credential_fd=9))
         args = argparse.Namespace(
-            command=["tools/credential_exec.py", "--credential-fd", "10", "true"],
+            command=["/worktree/state/tools/credential_exec.py", "--credential-fd", "10", "true"],
             command_class="git-publication",
             credential_fd=9,
             _envelope_worktree="/worktree",
@@ -120,7 +125,8 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
     def test_descriptor_mount_builder_keeps_git_metadata_capability(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / ".git").write_text("gitdir: metadata", encoding="utf-8")
+            (root / ".git").mkdir()
+            (root / "src").mkdir()
             descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 args = argparse.Namespace(
@@ -142,6 +148,251 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required for sandbox verification")
 class ExecutionSandboxTests(unittest.TestCase):
     """Verify shell commands cannot escape the declared writable paths."""
+
+    def test_git_metadata_from_real_linked_worktree_is_available(self) -> None:
+        with TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            repo, worktree, state = base / "repo", base / "linked", base / "state"
+            repo.mkdir()
+            state.mkdir()
+            for arguments in (
+                ["init", "-q"],
+                ["config", "user.name", "Fixture"],
+                ["config", "user.email", "fixture@example.invalid"],
+                ["commit", "--allow-empty", "-qm", "fixture"],
+                ["worktree", "add", "-q", "-b", "fixture", str(worktree)],
+            ):
+                subprocess.run(["git", "-C", str(repo), *arguments], check=True)  # noqa: S603, S607
+            descriptor = os.open(worktree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                args = argparse.Namespace(
+                    command=[
+                        "git",
+                        "-C",
+                        "/worktree/product",
+                        "rev-parse",
+                        "--is-inside-work-tree",
+                    ],
+                    _envelope_worktree=str(worktree),
+                    _envelope_worktree_fd=descriptor,
+                    _envelope_state_root=str(state),
+                    _envelope_read_scope=[],
+                    _envelope_write_scope=[],
+                    _envelope_git_metadata=True,
+                )
+                result = subprocess.run(  # noqa: S603
+                    sandboxed_envelope_command(args),
+                    pass_fds=(descriptor,),
+                    capture_output=True,
+                    check=False,
+                    timeout=15,
+                )
+                self.assertEqual(0, result.returncode, result.stderr.decode())
+                self.assertEqual(b"true\n", result.stdout)
+                args.command = ["git", "-C", "/worktree/product", "rev-parse", "--show-toplevel"]
+                status = subprocess.run(  # noqa: S603
+                    sandboxed_envelope_command(args),
+                    pass_fds=(descriptor,),
+                    capture_output=True,
+                    check=False,
+                    timeout=15,
+                )
+                self.assertEqual(0, status.returncode, status.stderr.decode())
+                self.assertEqual(b"/worktree/product\n", status.stdout)
+            finally:
+                os.close(descriptor)
+
+    def test_root_qualified_mounts_use_their_own_roots(self) -> None:
+        with TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            product, state, source = (base / name for name in ("product", "state", "source"))
+            for root in (product, state, source):
+                root.mkdir()
+                (root / "marker").write_text(root.name, encoding="utf-8")
+            (product / ".git").mkdir()
+            descriptor = os.open(product, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                args = argparse.Namespace(
+                    command=["sh", "-c", "cat product/marker state/marker source/marker"],
+                    _envelope_worktree=str(product),
+                    _envelope_worktree_fd=descriptor,
+                    _envelope_state_root=str(state),
+                    _envelope_source_root=str(source),
+                    _envelope_read_scope=["product:marker", "state:marker", "source:marker"],
+                    _envelope_write_scope=[],
+                    _envelope_git_metadata=True,
+                )
+                result = subprocess.run(  # noqa: S603
+                    sandboxed_envelope_command(args),
+                    pass_fds=(descriptor,),
+                    capture_output=True,
+                    check=False,
+                    timeout=15,
+                )
+                self.assertEqual(0, result.returncode, result.stderr.decode())
+                self.assertEqual(b"productstatesource", result.stdout)
+            finally:
+                os.close(descriptor)
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is required for local TLS")
+    def test_publication_git_https_uses_fd_credentials_in_real_sandbox(self) -> None:
+        fixture_value = b"fixture-token"
+        observed: list[str] = []
+        expected = "Basic " + base64.b64encode(b"fixture:" + fixture_value).decode()
+        posted: list[bytes] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                authorization = self.headers.get("Authorization", "")
+                observed.append(authorization)
+                if authorization != expected:
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", "Basic realm=fixture")
+                else:
+                    advertisement = b"# service=git-receive-pack\n"
+                    capabilities = b"0" * 40 + b" capabilities^{}\x00report-status\n"
+                    body = (
+                        f"{len(advertisement) + 4:04x}".encode()
+                        + advertisement
+                        + b"0000"
+                        + f"{len(capabilities) + 4:04x}".encode()
+                        + capabilities
+                        + b"0000"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-git-receive-pack-advertisement")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                posted.append(self.rfile.read(int(self.headers["Content-Length"])))
+                response = b"000eunpack ok\n001aok refs/heads/fixture\n0000"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-git-receive-pack-result")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+            def log_message(self, _format: str, *args: object) -> None:
+                pass
+
+        with TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            repo, product, state = base / "repo", base / "product", base / "state"
+            repo.mkdir()
+            for arguments in (
+                ["init", "-q"],
+                ["config", "user.name", "Fixture"],
+                ["config", "user.email", "fixture@example.invalid"],
+                ["commit", "--allow-empty", "-qm", "fixture"],
+                ["worktree", "add", "-q", "-b", "fixture", str(product)],
+            ):
+                subprocess.run(["git", "-C", str(repo), *arguments], check=True)  # noqa: S603, S607
+            (state / "tools").mkdir(parents=True)
+            helper = Path(__file__).resolve().parents[1] / "tools" / "credential_exec.py"
+            shutil.copy2(helper, state / "tools" / "credential_exec.py")
+            fake_gh = state / "tools" / "gh"
+            fake_gh.write_text(
+                "#!/usr/bin/sh\n"
+                'if [ "$1 $2 $3" = "auth login --with-token" ]; then\n'
+                '  read -r token; [ "$token" = fixture-token ] || exit 1\n'
+                '  printf %s "$token" > /tmp/fixture-token; exit 0\n'
+                "fi\n"
+                'if [ "$1 $2" = "auth git-credential" ]; then\n'
+                '  printf "username=fixture\\npass"; printf "word="; '
+                "cat /tmp/fixture-token; echo; exit 0\n"
+                "fi\nexit 1\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o755)
+            key, cert = base / "key.pem", base / "cert.pem"
+            subprocess.run(  # noqa: S603
+                [
+                    shutil.which("openssl") or "",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=localhost",
+                    "-addext",
+                    "subjectAltName=DNS:localhost",
+                    "-keyout",
+                    str(key),
+                    "-out",
+                    str(cert),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            server = http.server.HTTPServer(("localhost", 0), Handler)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            root_fd = os.open(product, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            read_fd, write_fd = os.pipe()
+            try:
+                os.write(write_fd, fixture_value + b"\n")
+                os.close(write_fd)
+                write_fd = -1
+                args = argparse.Namespace(
+                    command=[
+                        "/worktree/state/tools/credential_exec.py",
+                        "--credential-fd",
+                        str(read_fd),
+                        "git",
+                        "-C",
+                        "/worktree/product",
+                        "push",
+                        f"https://localhost:{server.server_port}/repo.git",
+                        "HEAD:refs/heads/fixture",
+                    ],
+                    command_class="git-publication",
+                    credential_fd=read_fd,
+                    _envelope_worktree=str(product),
+                    _envelope_worktree_fd=root_fd,
+                    _envelope_state_root=str(state),
+                    _envelope_read_scope=["state:tools/gh"],
+                    _envelope_write_scope=[],
+                    _envelope_git_metadata=True,
+                    _envelope_network=True,
+                )
+                command = sandboxed_envelope_command(args)
+                payload = json.loads(command[4])
+                payload["command"].extend(["--setenv", "PATH", "/worktree/state/tools:/usr/bin"])
+                fixture_ca = "/tmp/fixture-ca.pem"  # noqa: S108 -- private sandbox tmpfs.
+                payload["command"].extend(["--ro-bind", str(cert), fixture_ca])
+                payload["command"].extend(["--setenv", "SSL_CERT_FILE", fixture_ca])
+                payload["command"].extend(["--setenv", "GIT_SSL_CAINFO", fixture_ca])
+                command[4] = json.dumps(payload)
+                result = subprocess.run(  # noqa: S603
+                    command,
+                    pass_fds=(root_fd, read_fd),
+                    capture_output=True,
+                    check=False,
+                    timeout=20,
+                )
+                self.assertIn(expected, observed, result.stderr.decode())
+                self.assertTrue(posted, result.stderr.decode())
+                self.assertEqual(0, result.returncode, result.stderr.decode())
+                self.assertNotIn(fixture_value, result.stdout + result.stderr)
+            finally:
+                os.close(root_fd)
+                os.close(read_fd)
+                if write_fd >= 0:
+                    os.close(write_fd)
+                server.shutdown()
+                worker.join(timeout=5)
+                server.server_close()
 
     def test_publication_handoff_executes_in_real_sandbox(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -171,13 +422,20 @@ class ExecutionSandboxTests(unittest.TestCase):
                 write_fd = -1
                 fd = str(read_fd)
                 args = argparse.Namespace(
-                    command=["tools/credential_exec.py", "--credential-fd", fd, "tools/gh", fd],
+                    command=[
+                        "/worktree/state/tools/credential_exec.py",
+                        "--credential-fd",
+                        fd,
+                        "tools/gh",
+                        fd,
+                    ],
                     command_class="git-publication",
                     credential_fd=read_fd,
                     _envelope_worktree=str(root),
                     _envelope_write_scope=["results"],
                     _envelope_read_scope=["tools"],
                     _envelope_network=True,
+                    _envelope_state_root=str(root),
                 )
                 command = sandboxed_envelope_command(args)
                 # The sandbox sees the fake gh in its admitted read-only tool scope.
@@ -199,7 +457,7 @@ class ExecutionSandboxTests(unittest.TestCase):
                     bad_fd = str(bad_read)
                     args.credential_fd = bad_read
                     args.command = [
-                        "tools/credential_exec.py",
+                        "/worktree/state/tools/credential_exec.py",
                         "--credential-fd",
                         bad_fd,
                         "tools/gh",

@@ -133,6 +133,7 @@ class ExecutionEnvelopeHandoffctlCoverageTest(unittest.TestCase):
         self.assertEqual(
             {
                 "relative": "read",
+                "source": str(root / "read"),
                 "destination": "/worktree/read",
                 "mode": "--ro-bind",
             },

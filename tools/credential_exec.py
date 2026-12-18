@@ -37,7 +37,16 @@ def main(argv: list[str] | None = None) -> int:
     if login.returncode:
         return int(login.returncode)
     os.close(args.credential_fd)
-    os.execvpe(args.command[0], args.command, os.environ)  # noqa: S606
+    environment = os.environ.copy()
+    environment.update(
+        GIT_CONFIG_COUNT="2",
+        GIT_CONFIG_KEY_0="credential.helper",
+        GIT_CONFIG_VALUE_0="",
+        GIT_CONFIG_KEY_1="credential.helper",
+        GIT_CONFIG_VALUE_1=f"!{gh} auth git-credential",
+        GIT_TERMINAL_PROMPT="0",
+    )
+    os.execvpe(args.command[0], args.command, environment)  # noqa: S606
     raise RuntimeError("credential command exec returned unexpectedly")
 
 
