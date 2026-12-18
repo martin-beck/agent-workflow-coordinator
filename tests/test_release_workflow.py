@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Contract checks for the non-publishing release tag readiness gate."""
 
+import unittest
 from pathlib import Path
 
 WORKFLOW = (Path(__file__).parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
@@ -47,13 +48,15 @@ def test_release_workflow_accepts_one_bounded_transient_transition_without_dirty
     assert 'if [[ -n "$(git status --porcelain=v1)" ]]; then' in WORKFLOW
 
 
-def test_fresh_clone_installs_locked_dependencies_before_validation() -> None:
-    fresh_clone = WORKFLOW.split("- name: Revalidate from a fresh clone", 1)[1].split(
-        "- name: Prepare release tag command", 1
-    )[0]
-    clone = fresh_clone.index("git clone --no-local --no-hardlinks")
-    install = fresh_clone.index(
-        'uv sync --directory "$RUNNER_TEMP/release-clone" --locked --only-group quality'
-    )
-    validate = fresh_clone.index("python -m tools.verify_release_identity")
-    assert clone < install < validate
+class ReleaseWorkflowContractTests(unittest.TestCase):
+    def test_fresh_clone_installs_locked_dependencies_before_validation(self) -> None:
+        fresh_clone = WORKFLOW.split("- name: Revalidate from a fresh clone", 1)[1].split(
+            "- name: Prepare release tag command", 1
+        )[0]
+        clone = fresh_clone.index("git clone --no-local --no-hardlinks")
+        install = fresh_clone.index(
+            'uv sync --directory "$RUNNER_TEMP/release-clone" --locked --only-group quality'
+        )
+        validate = fresh_clone.index("python -m tools.verify_release_identity")
+        self.assertLess(clone, install)
+        self.assertLess(install, validate)
