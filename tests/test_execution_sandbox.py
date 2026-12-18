@@ -82,8 +82,8 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
             with patch("tools.execution_envelope.shutil.which", return_value="bwrap"):
                 command = sandboxed_envelope_command(args)
             payload = json.loads(command[4])
-            self.assertIn("--preserve-fd", payload["command"])
-            self.assertIn("9", payload["command"])
+            self.assertNotIn("--preserve-fd", payload["command"])
+            self.assertNotIn("9", payload["command"])
 
     def test_credential_fd_rejects_non_publication_commands(self) -> None:
         args = argparse.Namespace(
@@ -97,6 +97,24 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
             _envelope_network=False,
         )
         with self.assertRaisesRegex(RuntimeError, "authorized git-publication"):
+            sandboxed_envelope_command(args)
+
+    def test_credential_requires_bound_envelope_and_matching_helper_arguments(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "authorized execution envelope"):
+            sandboxed_envelope_command(argparse.Namespace(command=["true"], credential_fd=9))
+        args = argparse.Namespace(
+            command=["tools/credential_exec.py", "--credential-fd", "10", "true"],
+            command_class="git-publication",
+            credential_fd=9,
+            _envelope_worktree="/worktree",
+            _envelope_write_scope=[],
+            _envelope_read_scope=[],
+            _envelope_network=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, "descriptor must match"):
+            sandboxed_envelope_command(args)
+        args.command[0] = "elsewhere/credential_exec.py"
+        with self.assertRaisesRegex(RuntimeError, "command entrypoint"):
             sandboxed_envelope_command(args)
 
     def test_descriptor_mount_builder_keeps_git_metadata_capability(self) -> None:
@@ -124,6 +142,87 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required for sandbox verification")
 class ExecutionSandboxTests(unittest.TestCase):
     """Verify shell commands cannot escape the declared writable paths."""
+
+    def test_publication_handoff_executes_in_real_sandbox(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "tools").mkdir()
+            (root / "results").mkdir()
+            helper = Path(__file__).resolve().parents[1] / "tools" / "credential_exec.py"
+            shutil.copy2(helper, root / "tools" / "credential_exec.py")
+            fake_gh = root / "tools" / "gh"
+            fake_gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                'if sys.argv[1:] == ["auth", "login", "--with-token"]:\n'
+                "    raise SystemExit(0 if sys.stdin.buffer.read() == "
+                'b"fixture-value\\n" else 1)\n'
+                'Path("results/completed").write_text("ok")\n'
+                "raise SystemExit(0 if not os.path.exists("
+                '"/proc/self/fd/" + sys.argv[1]) else 2)\n',
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o755)
+            read_fd, write_fd = os.pipe()
+            try:
+                os.write(write_fd, b"fixture-value\n")
+                os.close(write_fd)
+                write_fd = -1
+                fd = str(read_fd)
+                args = argparse.Namespace(
+                    command=["tools/credential_exec.py", "--credential-fd", fd, "tools/gh", fd],
+                    command_class="git-publication",
+                    credential_fd=read_fd,
+                    _envelope_worktree=str(root),
+                    _envelope_write_scope=["results"],
+                    _envelope_read_scope=["tools"],
+                    _envelope_network=True,
+                )
+                command = sandboxed_envelope_command(args)
+                # The sandbox sees the fake gh in its admitted read-only tool scope.
+                payload = json.loads(command[4])
+                payload["command"].extend(["--setenv", "PATH", "/worktree/tools:/usr/bin"])
+                command[4] = json.dumps(payload)
+                result = subprocess.run(  # noqa: S603
+                    command, check=False, pass_fds=(read_fd,), capture_output=True, timeout=15
+                )
+                self.assertEqual(0, result.returncode, result.stderr.decode())
+                self.assertNotIn(b"fixture-value", result.stdout + result.stderr)
+                self.assertEqual("ok", (root / "results" / "completed").read_text())
+                (root / "results" / "completed").unlink()
+                bad_read, bad_write = os.pipe()
+                try:
+                    os.write(bad_write, b"incorrect\n")
+                    os.close(bad_write)
+                    bad_write = -1
+                    bad_fd = str(bad_read)
+                    args.credential_fd = bad_read
+                    args.command = [
+                        "tools/credential_exec.py",
+                        "--credential-fd",
+                        bad_fd,
+                        "tools/gh",
+                        bad_fd,
+                    ]
+                    denied = sandboxed_envelope_command(args)
+                    payload = json.loads(denied[4])
+                    payload["command"].extend(["--setenv", "PATH", "/worktree/tools:/usr/bin"])
+                    denied[4] = json.dumps(payload)
+                    failure = subprocess.run(  # noqa: S603
+                        denied, check=False, pass_fds=(bad_read,), capture_output=True, timeout=15
+                    )
+                    self.assertNotEqual(0, failure.returncode)
+                    self.assertFalse((root / "results" / "completed").exists())
+                    self.assertNotIn(b"incorrect", failure.stdout + failure.stderr)
+                finally:
+                    os.close(bad_read)
+                    if bad_write >= 0:
+                        os.close(bad_write)
+            finally:
+                os.close(read_fd)
+                if write_fd >= 0:
+                    os.close(write_fd)
 
     def command(
         self, root: Path, shell: str, scope: list[str], read_scope: list[str] | None = None
