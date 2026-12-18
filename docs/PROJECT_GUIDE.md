@@ -189,6 +189,9 @@ Execution envelopes are offline by default. A version-2 envelope may explicitly 
 `git_metadata` and `network` capabilities, but only `git-publication` may use them. The network
 capability also requires the invocation flag `--authorize-external-side-effects`; the sandbox then
 mounts only the admitted worktree metadata (`.git`) read-only and shares the caller's network.
+Git publication runs from `/worktree/product` for root-qualified envelopes. Linked worktrees are
+rejected for Git publication because their shared Git directory contains other worktrees and cannot
+be mounted without widening access. Use a separate clone until scoped metadata projection is supported.
 Version-1 envelopes and all read, test, and source-write commands retain the isolated network-denied
 behavior. Missing, partial, or ambiguous capability declarations fail closed.
 

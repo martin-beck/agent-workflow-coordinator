@@ -149,7 +149,7 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
 class ExecutionSandboxTests(unittest.TestCase):
     """Verify shell commands cannot escape the declared writable paths."""
 
-    def test_git_metadata_from_real_linked_worktree_is_available(self) -> None:
+    def test_linked_worktree_metadata_is_denied_without_exposing_siblings(self) -> None:
         with TemporaryDirectory() as temporary:
             base = Path(temporary)
             repo, worktree, state = base / "repo", base / "linked", base / "state"
@@ -163,6 +163,21 @@ class ExecutionSandboxTests(unittest.TestCase):
                 ["worktree", "add", "-q", "-b", "fixture", str(worktree)],
             ):
                 subprocess.run(["git", "-C", str(repo), *arguments], check=True)  # noqa: S603, S607
+            sibling = base / "sibling"
+            subprocess.run(  # noqa: S603
+                [
+                    shutil.which("git") or "",
+                    "-C",
+                    str(repo),
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "sibling",
+                    str(sibling),
+                ],
+                check=True,
+            )
             descriptor = os.open(worktree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 args = argparse.Namespace(
@@ -180,25 +195,8 @@ class ExecutionSandboxTests(unittest.TestCase):
                     _envelope_write_scope=[],
                     _envelope_git_metadata=True,
                 )
-                result = subprocess.run(  # noqa: S603
-                    sandboxed_envelope_command(args),
-                    pass_fds=(descriptor,),
-                    capture_output=True,
-                    check=False,
-                    timeout=15,
-                )
-                self.assertEqual(0, result.returncode, result.stderr.decode())
-                self.assertEqual(b"true\n", result.stdout)
-                args.command = ["git", "-C", "/worktree/product", "rev-parse", "--show-toplevel"]
-                status = subprocess.run(  # noqa: S603
-                    sandboxed_envelope_command(args),
-                    pass_fds=(descriptor,),
-                    capture_output=True,
-                    check=False,
-                    timeout=15,
-                )
-                self.assertEqual(0, status.returncode, status.stderr.decode())
-                self.assertEqual(b"/worktree/product\n", status.stdout)
+                with self.assertRaisesRegex(RuntimeError, "scoped Git metadata projection"):
+                    sandboxed_envelope_command(args)
             finally:
                 os.close(descriptor)
 
@@ -213,7 +211,7 @@ class ExecutionSandboxTests(unittest.TestCase):
             descriptor = os.open(product, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 args = argparse.Namespace(
-                    command=["sh", "-c", "cat product/marker state/marker source/marker"],
+                    command=["sh", "-c", "cat marker ../state/marker ../source/marker"],
                     _envelope_worktree=str(product),
                     _envelope_worktree_fd=descriptor,
                     _envelope_state_root=str(state),
@@ -281,16 +279,15 @@ class ExecutionSandboxTests(unittest.TestCase):
 
         with TemporaryDirectory() as temporary:
             base = Path(temporary)
-            repo, product, state = base / "repo", base / "product", base / "state"
-            repo.mkdir()
+            product, state = base / "product", base / "state"
+            product.mkdir()
             for arguments in (
                 ["init", "-q"],
                 ["config", "user.name", "Fixture"],
                 ["config", "user.email", "fixture@example.invalid"],
                 ["commit", "--allow-empty", "-qm", "fixture"],
-                ["worktree", "add", "-q", "-b", "fixture", str(product)],
             ):
-                subprocess.run(["git", "-C", str(repo), *arguments], check=True)  # noqa: S603, S607
+                subprocess.run(["git", "-C", str(product), *arguments], check=True)  # noqa: S603, S607
             (state / "tools").mkdir(parents=True)
             helper = Path(__file__).resolve().parents[1] / "tools" / "credential_exec.py"
             shutil.copy2(helper, state / "tools" / "credential_exec.py")
@@ -350,8 +347,6 @@ class ExecutionSandboxTests(unittest.TestCase):
                         "--credential-fd",
                         str(read_fd),
                         "git",
-                        "-C",
-                        "/worktree/product",
                         "push",
                         f"https://localhost:{server.server_port}/repo.git",
                         "HEAD:refs/heads/fixture",
@@ -432,15 +427,15 @@ class ExecutionSandboxTests(unittest.TestCase):
                     command_class="git-publication",
                     credential_fd=read_fd,
                     _envelope_worktree=str(root),
-                    _envelope_write_scope=["results"],
-                    _envelope_read_scope=["tools"],
+                    _envelope_write_scope=["product:results"],
+                    _envelope_read_scope=["product:tools"],
                     _envelope_network=True,
                     _envelope_state_root=str(root),
                 )
                 command = sandboxed_envelope_command(args)
                 # The sandbox sees the fake gh in its admitted read-only tool scope.
                 payload = json.loads(command[4])
-                payload["command"].extend(["--setenv", "PATH", "/worktree/tools:/usr/bin"])
+                payload["command"].extend(["--setenv", "PATH", "/worktree/product/tools:/usr/bin"])
                 command[4] = json.dumps(payload)
                 result = subprocess.run(  # noqa: S603
                     command, check=False, pass_fds=(read_fd,), capture_output=True, timeout=15
@@ -465,7 +460,9 @@ class ExecutionSandboxTests(unittest.TestCase):
                     ]
                     denied = sandboxed_envelope_command(args)
                     payload = json.loads(denied[4])
-                    payload["command"].extend(["--setenv", "PATH", "/worktree/tools:/usr/bin"])
+                    payload["command"].extend(
+                        ["--setenv", "PATH", "/worktree/product/tools:/usr/bin"]
+                    )
                     denied[4] = json.dumps(payload)
                     failure = subprocess.run(  # noqa: S603
                         denied, check=False, pass_fds=(bad_read,), capture_output=True, timeout=15
