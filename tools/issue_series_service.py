@@ -60,6 +60,7 @@ if TYPE_CHECKING:
         LOCK_TIMEOUT_SECONDS,
         ROOT,
         TASKS,
+        CoordinatorLockGuard,
         LockTimeoutError,
         Meta,
         StorageCommittedError,
@@ -281,9 +282,11 @@ def cmd_issue_series_plan(args: argparse.Namespace) -> None:
     print(receipt)
 
 
-def create_sqlite_issue_series(receipt: Meta, created: list[Task], policy: EvidencePolicy) -> None:
+def create_sqlite_issue_series(
+    receipt: Meta, created: list[Task], policy: EvidencePolicy, guard: CoordinatorLockGuard
+) -> None:
     """Commit one preflighted series in SQLite before exporting disposable projections."""
-    backend = mutating_sqlite_backend()
+    backend = mutating_sqlite_backend(guard)
     backend.create_issue_series(
         receipt,
         created,
@@ -352,7 +355,7 @@ def create_git_issue_series(receipt: Meta, created: list[Task], policy: Evidence
 
 def cmd_issue_series_create(args: argparse.Namespace) -> None:
     """Atomically create one locally validated series through selected local authority."""
-    with locked(phase="issue_series_create"):
+    with locked(phase="issue_series_create") as guard:
         selected_backend = str(backend_selection()["backend"])
         if selected_backend not in {"git", "sqlite"}:
             raise RuntimeError("BACKEND_CHANGED: retry issue-series create")
@@ -376,7 +379,7 @@ def cmd_issue_series_create(args: argparse.Namespace) -> None:
         if errors:
             raise RuntimeError("issue-series preflight failed:\n" + "\n".join(sorted(set(errors))))
         if selected_backend == "sqlite":
-            create_sqlite_issue_series(receipt, created, policy)
+            create_sqlite_issue_series(receipt, created, policy, guard)
         else:
             create_git_issue_series(receipt, created, policy)
 
@@ -457,11 +460,16 @@ def _git_resolve_issue_series_publication(record: Meta) -> None:
 
 
 def _record_issue_series_publication(
-    repository: str, issue_number: int, record: Meta, *, resolve: bool = False
+    repository: str,
+    issue_number: int,
+    record: Meta,
+    guard: CoordinatorLockGuard,
+    *,
+    resolve: bool = False,
 ) -> None:
     """Persist one optional projection with Git/SQLite parity."""
     if isinstance(storage_backend(), SQLiteBackend):
-        backend = mutating_sqlite_backend()
+        backend = mutating_sqlite_backend(guard)
         if resolve:
             backend.resolve_issue_series_publication(repository, issue_number, record)
         else:
@@ -591,7 +599,7 @@ def _live_issue_series_publication(
 
 def cmd_issue_series_publish(args: argparse.Namespace) -> None:  # noqa: C901
     """Record an optional local-first series projection outcome without changing task lifecycle."""
-    with locked(phase="issue_series_publish"):
+    with locked(phase="issue_series_publish") as guard:
         repository = str(args.repository)
         issue_number = int(args.issue_number)
         digest = str(args.expected_manifest_digest)
@@ -616,7 +624,7 @@ def cmd_issue_series_publish(args: argparse.Namespace) -> None:  # noqa: C901
             outcome = MockTransport(raw).publish(repository, issue_number, digest, markdown)
         if args.transport in {"dry-run", "mock"}:
             record = _publication_record(outcome, markdown)
-            _record_issue_series_publication(repository, issue_number, record)
+            _record_issue_series_publication(repository, issue_number, record, guard)
             print(json.dumps(record, sort_keys=True))
             return
         existing = _existing_issue_series_publication(repository, issue_number, digest)
@@ -624,13 +632,13 @@ def cmd_issue_series_publish(args: argparse.Namespace) -> None:  # noqa: C901
             reservation = _publication_record(
                 PublicationOutcome("ambiguous", key, digest), markdown
             )
-            _record_issue_series_publication(repository, issue_number, reservation)
+            _record_issue_series_publication(repository, issue_number, reservation, guard)
         elif existing.get("status") in {"published", "already_published"}:
             print(json.dumps(existing, sort_keys=True))
             return
     live_record: Meta | None = None
     with issue_series_publication_locked(key):
-        with locked(phase="issue_series_publish_prepare"):
+        with locked(phase="issue_series_publish_prepare") as guard:
             _issue_series_receipt(repository, issue_number, digest)
             existing = _existing_issue_series_publication(repository, issue_number, digest)
             if existing is not None and existing.get("status") in {
@@ -644,17 +652,17 @@ def cmd_issue_series_publish(args: argparse.Namespace) -> None:  # noqa: C901
                         PublicationOutcome("ambiguous", key, digest), markdown
                     )
                     _record_issue_series_publication(
-                        repository, issue_number, reservation, resolve=True
+                        repository, issue_number, reservation, guard, resolve=True
                     )
         if live_record is None:
             outcome = _core_value("_live_issue_series_publication")(
                 repository, issue_number, digest, markdown
             )
             live_record = _publication_record(outcome, markdown)
-            with locked(phase="issue_series_publish_resolve"):
+            with locked(phase="issue_series_publish_resolve") as guard:
                 _issue_series_receipt(repository, issue_number, digest)
                 _record_issue_series_publication(
-                    repository, issue_number, live_record, resolve=True
+                    repository, issue_number, live_record, guard, resolve=True
                 )
     print(json.dumps(live_record, sort_keys=True))
 
