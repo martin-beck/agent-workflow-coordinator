@@ -101,6 +101,63 @@ class ReplacementTests(unittest.TestCase):
         ):
             handoffctl.apply_replace_envelope(self._args(), meta)
 
+    def test_existing_timeout_cannot_be_removed_or_increased(self) -> None:
+        for timeout in (None, 61):
+            with self.subTest(timeout=timeout):
+                meta = self._meta()
+                successor = _envelope(2)
+                rule = cast(
+                    dict[str, Any], cast(dict[str, Any], successor["command_classes"])["test"]
+                )
+                if timeout is None:
+                    del rule["timeout_seconds"]
+                else:
+                    rule["timeout_seconds"] = timeout
+                with (
+                    patch.object(handoffctl, "require_role_admission"),
+                    patch.object(execution_envelope, "load", return_value=(successor, "", [])),
+                    self.assertRaisesRegex(RuntimeError, "cannot widen command timeout"),
+                ):
+                    handoffctl.apply_replace_envelope(self._args(), meta)
+                self.assertEqual("envelopes/AR-0001-e1.json", meta["execution_envelope_ref"])
+                self.assertNotIn("execution_envelope_replacements", meta)
+
+    def test_successor_timeout_may_be_equal_or_more_restrictive(self) -> None:
+        for timeout in (1, 59, 60):
+            with self.subTest(timeout=timeout):
+                meta = self._meta()
+                successor = _envelope(2)
+                rule = cast(
+                    dict[str, Any], cast(dict[str, Any], successor["command_classes"])["test"]
+                )
+                rule["timeout_seconds"] = timeout
+                with (
+                    patch.object(handoffctl, "require_role_admission"),
+                    patch.object(execution_envelope, "load", return_value=(successor, "", [])),
+                ):
+                    handoffctl.apply_replace_envelope(self._args(), meta)
+                self.assertEqual("envelopes/AR-0001-e2.json", meta["execution_envelope_ref"])
+
+    def test_successor_can_add_or_omit_previously_unbounded_timeout(self) -> None:
+        for timeout in (None, 60):
+            with self.subTest(timeout=timeout):
+                meta = self._meta()
+                old = cast(dict[str, Any], meta["execution_envelope"])
+                del old["command_classes"]["test"]["timeout_seconds"]
+                meta["execution_envelope_digest"] = canonical_digest(old)
+                successor = _envelope(2)
+                rule = cast(
+                    dict[str, Any], cast(dict[str, Any], successor["command_classes"])["test"]
+                )
+                if timeout is None:
+                    del rule["timeout_seconds"]
+                with (
+                    patch.object(handoffctl, "require_role_admission"),
+                    patch.object(execution_envelope, "load", return_value=(successor, "", [])),
+                ):
+                    handoffctl.apply_replace_envelope(self._args(), meta)
+                self.assertEqual("envelopes/AR-0001-e2.json", meta["execution_envelope_ref"])
+
 
 if __name__ == "__main__":
     unittest.main()
