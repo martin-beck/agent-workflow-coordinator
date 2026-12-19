@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.18 - 2026-12-19
+
+- Fix SQLite issue-series creation with a provisioned barrier by reusing the
+  caller-owned lock when reading its admission snapshot, avoiding self-deadlock.
+- Preserve lock-guard identity across the public launcher and packaged runtime,
+  and reject conflicting coordinator module instances.
+
 ## 0.7.17 - 2026-12-18
 
 - Fix SQLite issue-series creation and publication with a provisioned mutation
