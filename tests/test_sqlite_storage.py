@@ -25,6 +25,7 @@ from unittest.mock import patch
 from fixture_ids import project_uuid
 
 from tools import change_drift
+from tools import worktree_binding_recovery as binding_recovery
 from tools.sqlite_storage import (
     SQLiteAuthorityBinding,
     SQLiteBackend,
@@ -219,7 +220,106 @@ def sqlite_resume_worker(start: Any, outcomes: Any) -> None:
         outcomes.put(("accepted", "open"))
 
 
+def sqlite_binding_recovery_worker(start: Any, outcomes: Any) -> None:
+    """Compete to recover the same exact binding on SQLite authority."""
+    start.wait(5)
+    try:
+        CORE.mutate(binding_recovery_args(), "recover-worktree-binding")
+    except RuntimeError as error:
+        outcomes.put(("rejected", str(error)))
+    else:
+        outcomes.put(("accepted", "recovered"))
+
+
+def binding_recovery_args(**changes: object) -> argparse.Namespace:
+    values = {
+        "task": "AR-0001",
+        "expected_revision": 1,
+        "old_branch": "feature/old",
+        "old_worktree_key": "old-worker",
+        "branch": "",
+        "worktree_key": "",
+        "note": "verified inactive",
+    }
+    values.update(changes)
+    return argparse.Namespace(**values)
+
+
 class SQLiteStorageTest(unittest.TestCase):
+    def test_binding_recovery_sqlite_audit_and_exact_fences(self) -> None:
+        self.configure_core(backend="sqlite")
+        backend = self.create([task("AR-0001", branch="feature/old", worktree_key="old-worker")])
+        CORE.export_sqlite_projections()
+        for changes in (
+            {"expected_revision": 2},
+            {"old_branch": "feature/wrong"},
+            {"old_worktree_key": "wrong"},
+            {"note": "pass" + "word=fixture-secret"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                CORE.mutate(binding_recovery_args(**changes), "recover-worktree-binding")
+            self.assertEqual(1, backend.load_tasks()[0][1]["task_revision"])
+        with patch.object(binding_recovery, "require_product_worktree"):
+            CORE.mutate(
+                binding_recovery_args(branch="feature/new", worktree_key="new-worker"),
+                "recover-worktree-binding",
+            )
+        _, updated, body = backend.load_tasks()[0]
+        self.assertEqual(
+            ("feature/new", "new-worker", 2),
+            (updated["branch"], updated["worktree_key"], updated["task_revision"]),
+        )
+        self.assertIn("old-worker on feature/old", body)
+        self.assertIn("new-worker on feature/new", " ".join(body.split()))
+        self.assertIn("verified inactive", body)
+        projection = (self.tasks / "AR-0001-test.md").read_bytes()
+        CORE.export_sqlite_projections()
+        self.assertEqual(projection, (self.tasks / "AR-0001-test.md").read_bytes())
+
+    def test_binding_recovery_sqlite_race(self) -> None:
+        self.configure_core(backend="sqlite")
+        backend = self.create([task("AR-0001", branch="feature/old", worktree_key="old-worker")])
+        CORE.export_sqlite_projections()
+        context = multiprocessing.get_context("fork")
+        start = context.Event()
+        outcomes: Any = context.Queue()
+        workers = [
+            context.Process(target=sqlite_binding_recovery_worker, args=(start, outcomes))
+            for _ in range(2)
+        ]
+        for worker in workers:
+            worker.start()
+        start.set()
+        for worker in workers:
+            worker.join(10)
+            self.assertEqual(0, worker.exitcode)
+        self.assertEqual(
+            ["accepted", "rejected"], sorted(outcomes.get(timeout=2)[0] for _ in workers)
+        )
+        self.assertEqual(
+            ("", "", 2),
+            tuple(
+                backend.load_tasks()[0][1][name]
+                for name in ("branch", "worktree_key", "task_revision")
+            ),
+        )
+
+    def test_binding_recovery_projection_failure_is_recoverable(self) -> None:
+        self.configure_core(backend="sqlite")
+        backend = self.create([task("AR-0001", branch="feature/old", worktree_key="old-worker")])
+        CORE.export_sqlite_projections()
+        with (
+            patch.object(CORE, "export_sqlite_projections", side_effect=OSError(28, "disk full")),
+            self.assertRaisesRegex(CORE.StorageCommittedError, "SQLITE_COMMITTED_EXPORT_FAILED"),
+        ):
+            CORE.mutate(binding_recovery_args(), "recover-worktree-binding")
+        self.assertEqual(2, backend.load_tasks()[0][1]["task_revision"])
+        self.assertIn("feature/old", (self.tasks / "AR-0001-test.md").read_text())
+        CORE.export_sqlite_projections()
+        projected = (self.tasks / "AR-0001-test.md").read_text()
+        self.assertIn("verified inactive", projected)
+        self.assertIn('"branch": ""', projected)
+
     def test_change_drift_history_round_trips_and_keeps_the_revision_fence(self) -> None:
         record = change_drift._record(
             "baseline",

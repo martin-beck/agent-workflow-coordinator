@@ -2,9 +2,14 @@
 # SPDX-License-Identifier: MIT
 
 import argparse
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from tools import handoffctl as h
+from tools import worktree_binding_recovery as recovery
 
 
 class LegacyBindingRepairTests(unittest.TestCase):
@@ -57,6 +62,135 @@ class LegacyBindingRepairTests(unittest.TestCase):
         h.apply_repair_legacy_binding(self.args, value, [])
         self.assertEqual("", value["worktree_key"])
         self.assertEqual("legacy/completed", value["branch"])
+
+
+class CompleteBindingRecoveryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.args = argparse.Namespace(
+            expected_revision=4,
+            old_branch="feature/old",
+            old_worktree_key="old-worker",
+            branch="",
+            worktree_key="",
+            note="verified inactive",
+        )
+        self.meta = {
+            "id": "AR-0001",
+            "task_revision": 4,
+            "status": "open",
+            "owner": "",
+            "claim_expires": "",
+            "branch": "feature/old",
+            "worktree_key": "old-worker",
+        }
+
+    def test_exact_identity_clears_and_audits(self) -> None:
+        note = h.apply_recover_worktree_binding(self.args, self.meta, [])
+        self.assertEqual(("", ""), (self.meta["branch"], self.meta["worktree_key"]))
+        self.assertIn("old-worker on feature/old", note)
+        self.assertIn("verified inactive", note)
+
+    def test_replacement_and_conflict(self) -> None:
+        args = argparse.Namespace(
+            **{**vars(self.args), "branch": "feature/new", "worktree_key": "new-worker"}
+        )
+        conflict = {
+            "id": "AR-0002",
+            "status": "in_progress",
+            "branch": "feature/new",
+            "worktree_key": "other",
+        }
+        with self.assertRaisesRegex(RuntimeError, "conflicts"):
+            h.apply_recover_worktree_binding(args, dict(self.meta), [(h.ROOT, conflict, "")])
+        with patch.object(recovery, "require_product_worktree"):
+            h.apply_recover_worktree_binding(args, self.meta, [])
+        self.assertEqual(
+            ("feature/new", "new-worker"), (self.meta["branch"], self.meta["worktree_key"])
+        )
+
+    def test_invalid_inputs_preserve_metadata(self) -> None:
+        for change in (
+            {"expected_revision": 3},
+            {"old_branch": "wrong"},
+            {"old_worktree_key": "wrong"},
+            {"branch": "feature/new"},
+            {"worktree_key": "new-worker"},
+            {"branch": "feature/old", "worktree_key": "old-worker"},
+            {"note": ""},
+            {"note": "x" * 501},
+            {"note": "line one\nline two"},
+            {"note": "pass" + "word=fixture-secret"},
+        ):
+            value = dict(self.meta)
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                h.apply_recover_worktree_binding(
+                    argparse.Namespace(**{**vars(self.args), **change}), value, []
+                )
+            self.assertEqual(self.meta, value)
+
+    def test_active_or_unresolved_authority_rejected(self) -> None:
+        changes: tuple[dict[str, object], ...] = (
+            {"status": "in_progress"},
+            {"owner": "worker"},
+            {"claim_expires": "future"},
+            {"claim_process": {"pid": 1}},
+            {"execution_reservation": {}},
+            {"execution_envelope_ref": "envelopes/old.json"},
+        )
+        for change in changes:
+            value = {**self.meta, **change}
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                h.apply_recover_worktree_binding(self.args, value, [])
+
+    def test_replacement_is_registered_product_checkout_on_exact_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            product = root / "product"
+            product.mkdir()
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-C", str(product), *args], check=True, capture_output=True)  # noqa: S603, S607
+
+            git("init", "-q")
+            git(
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            )
+            git("worktree", "add", "-qb", "feature/new", str(root / "new-worker"))
+            args = argparse.Namespace(
+                **{**vars(self.args), "branch": "feature/new", "worktree_key": "new-worker"}
+            )
+            with patch.object(
+                h,
+                "config",
+                return_value={"projects_root": str(root), "product_worktree": "product"},
+            ):
+                h.apply_recover_worktree_binding(args, dict(self.meta), [])
+                with self.assertRaisesRegex(RuntimeError, "requested branch"):
+                    h.apply_recover_worktree_binding(
+                        argparse.Namespace(**{**vars(args), "branch": "feature/wrong"}),
+                        dict(self.meta),
+                        [],
+                    )
+                unrelated = root / "unrelated"
+                unrelated.mkdir()
+                subprocess.run(  # noqa: S603
+                    ["/usr/bin/git", "-C", str(unrelated), "init", "-q"],
+                    check=True,
+                    capture_output=True,
+                )
+                with self.assertRaisesRegex(RuntimeError, "configured product worktree"):
+                    h.apply_recover_worktree_binding(
+                        argparse.Namespace(**{**vars(args), "worktree_key": "unrelated"}),
+                        dict(self.meta),
+                        [],
+                    )
 
 
 if __name__ == "__main__":

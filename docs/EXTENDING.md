@@ -99,6 +99,7 @@ Propose the smallest deterministic setting, define its type and default, update 
 runtime validation, add enabled/disabled tests, document its effect, and verify it cannot weaken the
 binding or concurrency contract. Avoid executable plugin paths in tracked configuration: importing
 arbitrary project code into the mutation process would enlarge the trusted computing base.
+
 # Audited predicate-ledger repair
 
 `repair-predicate-ledger` is a narrow recovery transition for a completed,
@@ -119,3 +120,14 @@ function immediately validates the completed, inactive, unowned target, task
 specification, fresh candidate and evidence, then appends the audited correction.
 No other command may use this omission, and a normal lifecycle transition still
 validates the complete ledger before it can commit.
+
+# Recovering a stale worktree binding
+
+`handoffctl recover-worktree-binding TASK --expected-revision REV --old-branch BRANCH
+--old-worktree-key KEY --note REASON` clears a complete stale binding on an open,
+unowned task with no lease, outstanding execution, or bound execution envelope.
+Supply both `--branch` and `--worktree-key` to replace it with a registered
+worktree of the configured product on that exact branch. The command checks the exact old identity,
+rejects active identity conflicts and live retry claims, and retains the old
+and new identities and reason in the task history. A later owner can bind a cleared
+task normally. This does not bypass execution-envelope or project binding checks.

@@ -19,6 +19,7 @@ OPERATIONS = (
     "accept",
     "bind-spec",
     "bind-worktree",
+    "recover-worktree-binding",
     "bind-envelope",
     "recover_expired",
     "recover-execution",

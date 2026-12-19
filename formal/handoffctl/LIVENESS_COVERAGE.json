@@ -19,7 +19,8 @@
             "WorktreeBindingIsMonotonic",
             "AcceptedWorktreeBindIsBound",
             "PartialWorktreeKeyIsPreserved",
-            "UniqueActiveWorktreeIdentity"
+            "UniqueActiveWorktreeIdentity",
+            "AcceptedRecoveryHasExactRevision"
         ],
         "properties": ["EventualCompletion"]
     },
