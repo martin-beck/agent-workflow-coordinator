@@ -39,6 +39,66 @@ _BARE_SHA256 = re.compile(r"[0-9a-f]{64}$")
 _EXECUTION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _TASK_ID = re.compile(r"AR-[0-9]{4}$")
 _EXECUTION_RESULT_CLASSIFICATIONS = frozenset({"EXIT", "SUBPROCESS_TIMEOUT"})
+
+
+def validate_private_history_target(meta: Meta, revision: int) -> None:
+    if meta.get("task_revision") != revision:
+        raise RuntimeError("stale task revision")
+    if meta.get("status") not in {
+        "open",
+        "blocked",
+        "planned",
+        "future",
+        "done",
+        "cancelled",
+        "superseded",
+    }:
+        raise RuntimeError("private history repair requires an inactive task")
+    if meta.get("owner") or meta.get("claim_expires") or meta.get("execution_reservation"):
+        raise RuntimeError("private history repair requires an unowned task without execution")
+
+
+def redact_private_history_entry(
+    body: str, digest: str, is_private: Callable[[str], bool]
+) -> tuple[str, str]:
+    """Redact one complete timestamped history entry, without printing its contents."""
+    entry_pattern = re.compile(r"(?m)^- [0-9]{4}-[0-9]{2}-[0-9]{2}T[^\n]*\n(?:  [^\n]*\n)*")
+    found = [
+        m
+        for m in entry_pattern.finditer(body)
+        if hashlib.sha256(m.group().encode()).hexdigest() == digest
+    ]
+    if len(found) != 1:
+        raise RuntimeError("entry digest must identify exactly one history entry")
+    entry = found[0].group()
+    if not is_private(entry):
+        raise RuntimeError("identified history entry has no privacy finding")
+    replacement = f"- [private history redacted; sha256={digest}]\n"
+    return body[: found[0].start()] + replacement + body[found[0].end() :], entry
+
+
+def private_history_candidates(body: str, is_private: Callable[[str], bool]) -> list[str]:
+    """Return only digests, never the contents, of bounded private history entries."""
+    pattern = re.compile(r"(?m)^- [0-9]{4}-[0-9]{2}-[0-9]{2}T[^\n]*\n(?:  [^\n]*\n)*")
+    result: list[str] = []
+    for match in pattern.finditer(body):
+        if is_private(match.group()):
+            if len(result) == 1024:
+                raise RuntimeError("too many private history entries to inspect")
+            result.append(hashlib.sha256(match.group().encode()).hexdigest())
+    return result
+
+
+def matching_history_notes(body: str, note: str) -> int:
+    """Count timestamped entries whose complete normalized note matches."""
+    normalized_note = " ".join(note.split())
+    pattern = re.compile(r"(?m)^- [0-9]{4}-[0-9]{2}-[0-9]{2}T[^\n]*\n(?:  [^\n]*\n)*")
+    return sum(
+        " ".join(match.group().split()).endswith(": " + normalized_note)
+        for match in pattern.finditer(body)
+    )
+
+
 _PUBLICATION_STATUSES = frozenset(
     {
         "published",
@@ -836,6 +896,76 @@ class SQLiteBackend:
                         ORDER BY sequence DESC LIMIT 32)""",
                     (task_id, task_id),
                 )
+
+    def repair_private_history(  # noqa: C901
+        self,
+        task_id: str,
+        expected_revision: int,
+        digest: str,
+        at: str,
+        is_private: Callable[[Path, str], bool],
+    ) -> None:
+        """Repair the task and matching event note under one authoritative transaction."""
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise RuntimeError("entry digest must be a lowercase SHA-256 digest")
+        with self.transaction() as connection:
+            if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise StorageCorruptionError("SQLITE_CORRUPT: quick check failed")
+            if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise StorageCorruptionError("SQLITE_CORRUPT: foreign key check failed")
+            selected = next(
+                (task for task in self._load(connection) if task[1]["id"] == task_id), None
+            )
+            if selected is None:
+                raise RuntimeError(f"unknown task {task_id}")
+            path, meta, body = selected
+            validate_private_history_target(meta, expected_revision)
+            replacement, entry = redact_private_history_entry(
+                body, digest, lambda value: is_private(path, value)
+            )
+            event_rows = connection.execute(
+                "SELECT sequence, note FROM events WHERE task_id=?", (task_id,)
+            ).fetchall()
+            for row in event_rows:
+                note = str(row["note"])
+                if is_private(path, note) and matching_history_notes(entry, note) == 1:
+                    matches = matching_history_notes(body, note)
+                    if matches != 1:
+                        raise RuntimeError("ambiguous private event note requires manual recovery")
+                    event_digest = hashlib.sha256(note.encode()).hexdigest()
+                    connection.execute(
+                        "UPDATE events SET note=? WHERE sequence=?",
+                        (f"[private event note redacted; sha256={event_digest}]", row["sequence"]),
+                    )
+                elif is_private(path, note) and matching_history_notes(body, note) == 0:
+                    raise RuntimeError("unmatched private event note requires manual recovery")
+            meta["task_revision"] = expected_revision + 1
+            meta["updated_at"] = at
+            cursor = connection.execute(
+                "UPDATE tasks SET meta_json=?, body=?, revision=?, updated_at=? "
+                "WHERE id=? AND revision=?",
+                (
+                    json.dumps(meta, sort_keys=True),
+                    replacement,
+                    expected_revision + 1,
+                    at,
+                    task_id,
+                    expected_revision,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("SQLITE_CONFLICT: exact-revision update lost its fence")
+            connection.execute(
+                "INSERT INTO events(task_id, revision, kind, recorded_at, note) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    task_id,
+                    expected_revision + 1,
+                    "repair-private-history",
+                    at,
+                    f"Private history entry redacted; sha256={digest}.",
+                ),
+            )
 
     def load_session_records(self, task_id: str | None = None) -> list[Meta]:
         """Load bounded session records from the authoritative SQLite store."""

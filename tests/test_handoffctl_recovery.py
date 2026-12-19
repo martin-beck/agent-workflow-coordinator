@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import unittest
 from pathlib import Path
@@ -22,6 +23,38 @@ class HandoffRecoveryTest(unittest.TestCase):
     tearDown = BASE.HandoffTest.tearDown
     make_task = BASE.HandoffTest.make_task
     refresh_views = BASE.HandoffTest.refresh_views
+
+    def test_private_history_repair_preserves_unrelated_git_history(self) -> None:
+        path = self.make_task()
+        meta, body = BASE.CORE.read_task(path)
+        entry = "- 2026-09-08T00:00:00+00:00: private /" + "home/user/file.\n"
+        BASE.CORE.write_task(path, meta, body + "\n" + entry)
+        self.refresh_views()
+        digest = hashlib.sha256(entry.encode()).hexdigest()
+        args = BASE.argparse.Namespace(task="AR-0001", expected_revision=1, entry_sha256=digest)
+        with patch.object(BASE.CORE, "commit", return_value=True):
+            BASE.CORE.repair_private_history(args)
+        updated, repaired = BASE.CORE.read_task(path)
+        self.assertEqual(2, updated["task_revision"])
+        self.assertIn("# Test", repaired)
+        self.assertIn(digest, repaired)
+        self.assertNotIn("user/file", repaired)
+
+    def test_git_rejects_private_note_before_wrapping(self) -> None:
+        path = self.make_task(
+            status="in_progress", owner="worker", claim_expires="2099-01-01T00:00:00+00:00"
+        )
+        before = path.read_text()
+        args = BASE.argparse.Namespace(
+            task="AR-0001",
+            owner="worker",
+            expected_revision=1,
+            status=None,
+            note="x " * 40 + "password=" + "y" * 50,
+        )
+        with self.assertRaisesRegex(RuntimeError, "credential"):
+            BASE.CORE.mutate(args, "update")
+        self.assertEqual(before, path.read_text())
 
     def test_recover_expired_allows_explicit_legacy_compatibility_recovery(self) -> None:
         path = self.make_task(

@@ -101,6 +101,20 @@ binding or concurrency contract. Avoid executable plugin paths in tracked config
 arbitrary project code into the mutation process would enlarge the trusted computing base.
 # Audited predicate-ledger repair
 
+## Private task history recovery
+
+For an inactive, unowned task whose historical note violates the privacy checks,
+`handoffctl inspect-private-history AR-0001` prints only the current revision and
+SHA-256 digests of affected complete timestamped entries. After preserving any
+required restricted backup, run `handoffctl repair-private-history AR-0001
+--expected-revision REVISION --entry-sha256 DIGEST`. The command takes the
+execution fence, verifies the exact revision and target, replaces only that
+entry with a digest marker, and records the correction. SQLite also redacts
+matching event notes within the same transaction. Repeat for other entries.
+Run `doctor` and reconcile generated views after recovery. This is not secure
+erasure: old Git commits, backups, SQLite WAL files and free pages can retain
+the original data and must be handled under the project retention policy.
+
 `repair-predicate-ledger` is a narrow recovery transition for a completed,
 inactive, unowned task whose predicate evidence must be refreshed after
 acceptance. It requires the exact task revision, an explicitly named predicate,
