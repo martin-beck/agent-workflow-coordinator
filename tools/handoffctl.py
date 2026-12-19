@@ -283,6 +283,7 @@ LIFECYCLE_MUTATION_COMMANDS = (
     "accept",
     "bind-spec",
     "bind-worktree",
+    "recover-worktree-binding",
     "bind-envelope",
     "replace-envelope",
     "release",
@@ -2865,6 +2866,12 @@ def apply_repair_legacy_binding(args: argparse.Namespace, meta: Meta, _tasks: li
     return repair(args, meta)
 
 
+def apply_recover_worktree_binding(args: argparse.Namespace, meta: Meta, tasks: list[Task]) -> str:
+    from tools.worktree_binding_recovery import recover
+
+    return recover(globals(), args, meta, tasks)
+
+
 def bind_envelope_candidate(args: argparse.Namespace, meta: Meta) -> tuple[Meta, str]:
     """Load an envelope and verify its identity against the exact task revision."""
     if not isinstance(meta.get("spec_ref"), str) or not isinstance(meta.get("spec_revision"), int):
@@ -3174,6 +3181,7 @@ def lifecycle_transition_handler(
         "bind-spec": lambda: apply_bind_spec(args, meta, policy),
         "bind-worktree": lambda: apply_bind_worktree(args, meta, tasks),
         "repair-legacy-binding": lambda: apply_repair_legacy_binding(args, meta, tasks),
+        "recover-worktree-binding": lambda: apply_recover_worktree_binding(args, meta, tasks),
         "repair-predicate-ledger": lambda: plr.repair(ROOT, args, meta, policy),
         "bind-envelope": lambda: apply_bind_envelope(args, meta),
         "replace-envelope": lambda: apply_replace_envelope(args, meta),
@@ -3404,6 +3412,7 @@ def mutate(args: argparse.Namespace, kind: str, policy: EvidencePolicy | None = 
         "recover-expired",
         "recover-execution",
         "abandon-execution",
+        "recover-worktree-binding",
     }:
         return _mutate_fenced(args, kind, policy)
     with task_execution_locked(args.task, exclusive=True, phase="task_lifecycle_mutation"):
@@ -4774,11 +4783,10 @@ def dispatch_bound_standard_command(args: argparse.Namespace) -> int:
     result = dispatch_returning_command(args)
     if result is not None:
         return result
-    if args.cmd in {"repair-legacy-binding", "repair-predicate-ledger"}:
-        dispatch_lifecycle_mutation(args)
-        return 0
     if args.cmd in (
         *LIFECYCLE_MUTATION_COMMANDS,
+        "repair-legacy-binding",
+        "repair-predicate-ledger",
         "gate",
     ):
         dispatch_lifecycle_mutation(args)
@@ -4986,6 +4994,9 @@ def main() -> int:
     item.add_argument("--expected-revision", type=int, required=True)
     item.add_argument("--worktree-key", required=True)
     item.add_argument("--note", required=True)
+    from tools.worktree_binding_recovery import add_parser
+
+    add_parser(commands)
     plr.add_parser(commands)
     item = commands.add_parser("bind-envelope")
     item.add_argument("task")

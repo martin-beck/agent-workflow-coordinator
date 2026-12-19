@@ -59,5 +59,82 @@ class LegacyBindingRepairTests(unittest.TestCase):
         self.assertEqual("legacy/completed", value["branch"])
 
 
+class CompleteBindingRecoveryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.args = argparse.Namespace(
+            expected_revision=4,
+            old_branch="feature/old",
+            old_worktree_key="old-worker",
+            branch="",
+            worktree_key="",
+            note="verified inactive",
+        )
+        self.meta = {
+            "id": "AR-0001",
+            "task_revision": 4,
+            "status": "open",
+            "owner": "",
+            "claim_expires": "",
+            "branch": "feature/old",
+            "worktree_key": "old-worker",
+        }
+
+    def test_exact_identity_clears_and_audits(self) -> None:
+        note = h.apply_recover_worktree_binding(self.args, self.meta, [])
+        self.assertEqual(("", ""), (self.meta["branch"], self.meta["worktree_key"]))
+        self.assertIn("old-worker on feature/old", note)
+        self.assertIn("verified inactive", note)
+
+    def test_replacement_and_conflict(self) -> None:
+        args = argparse.Namespace(
+            **{**vars(self.args), "branch": "feature/new", "worktree_key": "new-worker"}
+        )
+        conflict = {
+            "id": "AR-0002",
+            "status": "in_progress",
+            "branch": "feature/new",
+            "worktree_key": "other",
+        }
+        with self.assertRaisesRegex(RuntimeError, "conflicts"):
+            h.apply_recover_worktree_binding(args, dict(self.meta), [(h.ROOT, conflict, "")])
+        h.apply_recover_worktree_binding(args, self.meta, [])
+        self.assertEqual(
+            ("feature/new", "new-worker"), (self.meta["branch"], self.meta["worktree_key"])
+        )
+
+    def test_invalid_inputs_preserve_metadata(self) -> None:
+        for change in (
+            {"expected_revision": 3},
+            {"old_branch": "wrong"},
+            {"old_worktree_key": "wrong"},
+            {"branch": "feature/new"},
+            {"worktree_key": "new-worker"},
+            {"branch": "feature/old", "worktree_key": "old-worker"},
+            {"note": ""},
+            {"note": "x" * 501},
+            {"note": "line one\nline two"},
+            {"note": "pass" + "word=fixture-secret"},
+        ):
+            value = dict(self.meta)
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                h.apply_recover_worktree_binding(
+                    argparse.Namespace(**{**vars(self.args), **change}), value, []
+                )
+            self.assertEqual(self.meta, value)
+
+    def test_active_or_unresolved_authority_rejected(self) -> None:
+        changes: tuple[dict[str, object], ...] = (
+            {"status": "in_progress"},
+            {"owner": "worker"},
+            {"claim_expires": "future"},
+            {"claim_process": {"pid": 1}},
+            {"execution_reservation": {}},
+        )
+        for change in changes:
+            value = {**self.meta, **change}
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                h.apply_recover_worktree_binding(self.args, value, [])
+
+
 if __name__ == "__main__":
     unittest.main()

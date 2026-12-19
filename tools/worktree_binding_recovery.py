@@ -1,0 +1,70 @@
+# Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Audited recovery of inactive task worktree identities."""
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+
+def add_parser(commands: Any) -> None:
+    item = commands.add_parser("recover-worktree-binding")
+    item.add_argument("task")
+    item.add_argument("--expected-revision", type=int, required=True)
+    item.add_argument("--old-branch", required=True)
+    item.add_argument("--old-worktree-key", required=True)
+    item.add_argument("--branch", default="")
+    item.add_argument("--worktree-key", default="")
+    item.add_argument("--note", required=True)
+
+
+def require_recoverable(runtime: Any, args: Any, meta: dict[str, Any]) -> None:
+    if args.expected_revision != meta["task_revision"]:
+        raise RuntimeError("stale revision for worktree binding recovery")
+    if meta.get("status") != "open" or meta.get("owner") or meta.get("claim_expires"):
+        raise RuntimeError("binding recovery requires an open, unowned task without a lease")
+    if meta.get("claim_process") is not None:
+        raise RuntimeError("binding recovery requires a cleared worker identity")
+    runtime.require_no_execution_reservation(meta)
+    if not runtime.valid_binding_branch(args.old_branch) or not runtime.valid_binding_worktree(
+        args.old_worktree_key
+    ):
+        raise RuntimeError("invalid retained worktree identity")
+    if (meta.get("branch"), meta.get("worktree_key")) != (
+        args.old_branch,
+        args.old_worktree_key,
+    ):
+        raise RuntimeError("retained worktree identity does not match")
+
+
+def recover(namespace: dict[str, Any], args: Any, meta: dict[str, Any], tasks: list[Any]) -> str:
+    """Recover one exact inactive binding while retaining its audit trail."""
+    runtime = SimpleNamespace(**namespace)
+    require_recoverable(runtime, args, meta)
+    if bool(args.branch) != bool(args.worktree_key):
+        raise RuntimeError("replacement branch and worktree key must be supplied together")
+    if args.branch and (
+        not runtime.valid_binding_branch(args.branch)
+        or not runtime.valid_binding_worktree(args.worktree_key)
+    ):
+        raise RuntimeError("invalid replacement worktree identity")
+    if args.branch and runtime.binding_identity_conflicts(args, meta, tasks):
+        raise RuntimeError("replacement worktree identity conflicts with an active task")
+    if (args.branch, args.worktree_key) == (args.old_branch, args.old_worktree_key):
+        raise RuntimeError("replacement worktree identity must differ")
+    if not isinstance(args.note, str) or not args.note.strip() or len(args.note) > 500:
+        raise RuntimeError("binding recovery requires a bounded nonempty note")
+    if (
+        "\n" in args.note
+        or "\r" in args.note
+        or runtime.private_text_errors(Path("tasks/recovery.md"), args.note)
+    ):
+        raise RuntimeError("binding recovery note must be a single privacy-safe line")
+    runtime.retry_circuit.require_no_live_reservation(meta, runtime.now())
+    meta.update(branch=args.branch, worktree_key=args.worktree_key)
+    new_key = args.worktree_key or "none"
+    new_branch = args.branch or "none"
+    return (
+        f"Recovered worktree binding {args.old_worktree_key} on {args.old_branch} to "
+        f"{new_key} on {new_branch}: {args.note.strip()}"
+    )

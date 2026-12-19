@@ -25,6 +25,7 @@ SOURCE_FILES: tuple[tuple[str, str], ...] = (
     ("tools/execution_abandonment.py", "tools/execution_abandonment.py"),
     ("tools/execution_lifecycle.py", "tools/execution_lifecycle.py"),
     ("tools/legacy_binding_repair.py", "tools/legacy_binding_repair.py"),
+    ("tools/worktree_binding_recovery.py", "tools/worktree_binding_recovery.py"),
     ("tools/change_drift.py", "tools/change_drift.py"),
     ("tools/assumption_revalidation.py", "tools/assumption_revalidation.py"),
     ("tools/resume_card.py", "tools/resume_card.py"),

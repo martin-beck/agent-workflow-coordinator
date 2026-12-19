@@ -31,7 +31,7 @@ ReleaseOperations ==
     {"release_planned", "release_open", "release_blocked", "release_done"}
 
 Operations ==
-    {"promote", "resume", "unblock", "pause", "claim", "heartbeat", "update", "accept", "bind-spec", "bind-worktree", "bind-envelope", "replace-envelope", "recover_expired", "recover-execution", "abandon-execution", "change-drift", "assumption"}
+    {"promote", "resume", "unblock", "pause", "claim", "heartbeat", "update", "accept", "bind-spec", "bind-worktree", "recover-worktree-binding", "bind-envelope", "replace-envelope", "recover_expired", "recover-execution", "abandon-execution", "change-drift", "assumption"}
         \cup ReleaseOperations
 
 Phases == {"waiting", "holding", "releasing", "done"}
@@ -141,6 +141,9 @@ RequestedBranch(p) == "branch-1"
 RequestedWorktreeKey(p) ==
     IF dependencyReady[target[p]] THEN "worktree-1" ELSE "worktree-2"
 
+RecoveryClears(p) ==
+    operation[p] = "recover-worktree-binding" /\ ~dependencyReady[target[p]]
+
 NoOtherActiveWorktreeIdentity(p) ==
     \A t \in (Tasks \ {target[p]}):
         status[t] # "in_progress" \/
@@ -203,6 +206,12 @@ EnabledOperation(p) ==
             /\ ~leaseExpired[t]
             /\ specBound[t]
             /\ expected[p] = revision[t]
+      [] operation[p] = "recover-worktree-binding" ->
+            /\ status[t] = "open"
+            /\ owner[t] = NoActor
+            /\ worktreeBound[t]
+            /\ (RecoveryClears(p) \/ NoOtherActiveWorktreeIdentity(p))
+            /\ expected[p] = revision[t]
       [] operation[p] = "replace-envelope" ->
             /\ status[t] = "in_progress"
             /\ owner[t] = actor[p]
@@ -230,7 +239,7 @@ StatusAfter(p) ==
       [] operation[p] = "pause" -> "blocked"
       [] operation[p] = "claim" -> "in_progress"
       [] operation[p] \in {"recover_expired", "abandon-execution"} -> "open"
-      [] operation[p] \in {"heartbeat", "update", "accept", "bind-spec", "bind-worktree", "bind-envelope", "replace-envelope", "recover-execution", "abandon-execution", "change-drift", "assumption"} -> status[target[p]]
+      [] operation[p] \in {"heartbeat", "update", "accept", "bind-spec", "bind-worktree", "recover-worktree-binding", "bind-envelope", "replace-envelope", "recover-execution", "abandon-execution", "change-drift", "assumption"} -> status[target[p]]
       [] operation[p] = "release_planned" -> "planned"
       [] operation[p] = "release_open" -> "open"
       [] operation[p] = "release_blocked" -> "blocked"
@@ -252,13 +261,19 @@ SpecBoundAfter(p) ==
     IF operation[p] = "bind-spec" THEN TRUE ELSE specBound[target[p]]
 
 WorktreeBoundAfter(p) ==
-    IF operation[p] = "bind-worktree" THEN TRUE ELSE worktreeBound[target[p]]
+    IF RecoveryClears(p) THEN FALSE
+    ELSE IF operation[p] \in {"bind-worktree", "recover-worktree-binding"} THEN TRUE
+    ELSE worktreeBound[target[p]]
 
 BoundBranchAfter(p) ==
-    IF operation[p] = "bind-worktree" THEN RequestedBranch(p) ELSE boundBranch[target[p]]
+    IF RecoveryClears(p) THEN NoBranch
+    ELSE IF operation[p] \in {"bind-worktree", "recover-worktree-binding"} THEN RequestedBranch(p)
+    ELSE boundBranch[target[p]]
 
 BoundWorktreeKeyAfter(p) ==
-    IF operation[p] = "bind-worktree" THEN RequestedWorktreeKey(p) ELSE boundWorktreeKey[target[p]]
+    IF RecoveryClears(p) THEN NoWorktreeKey
+    ELSE IF operation[p] \in {"bind-worktree", "recover-worktree-binding"} THEN RequestedWorktreeKey(p)
+    ELSE boundWorktreeKey[target[p]]
 
 IdempotentWorktreeReplay(p) ==
     /\ operation[p] = "bind-worktree"
@@ -438,7 +453,8 @@ AcceptedWorktreeBindIsBound ==
         result[p] = "accepted" /\ operation[p] = "bind-worktree" => worktreeBound[target[p]]
 
 PartialWorktreeKeyIsPreserved ==
-    boundWorktreeKey["t1"] = "worktree-1"
+    boundWorktreeKey["t1"] = "worktree-1" \/ worktreeBound["t1"] \/
+        \E p \in Processes: result[p] = "accepted" /\ RecoveryClears(p) /\ target[p] = "t1"
 
 EventualCompletion ==
     <>(\A p \in Processes: pc[p] = "done")

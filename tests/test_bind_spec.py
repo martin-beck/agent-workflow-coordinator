@@ -119,6 +119,49 @@ class BindSpecTests(unittest.TestCase):
         core.atomic(self.root / "CURRENT.md", core.render_current(tasks))
         core.atomic(self.root / "STATUS.md", core.render_status_view(tasks))
 
+    def test_complete_binding_recovery_git_audits_and_rolls_back_failure(self) -> None:
+        self.make_task()
+        path, meta, body = core.locate("AR-0001")
+        meta.update(
+            status="open",
+            owner="",
+            claim_expires="",
+            branch="feature/old",
+            worktree_key="old-worker",
+        )
+        core.write_task(path, meta, body)
+        args = argparse.Namespace(
+            task="AR-0001",
+            expected_revision=1,
+            old_branch="feature/old",
+            old_worktree_key="old-worker",
+            branch="feature/new",
+            worktree_key="new-worker",
+            note="verified inactive",
+        )
+        with (
+            patch.object(core, "sync_replica_before_write"),
+            patch.object(core, "push_replica"),
+            patch.object(core, "commit", side_effect=RuntimeError("fixture failure")),
+        ):
+            before = path.read_bytes()
+            with self.assertRaisesRegex(RuntimeError, "fixture failure"):
+                core.mutate(args, "recover-worktree-binding")
+            self.assertEqual(before, path.read_bytes())
+        with (
+            patch.object(core, "sync_replica_before_write"),
+            patch.object(core, "push_replica"),
+            patch.object(core, "commit", return_value=True),
+        ):
+            core.mutate(args, "recover-worktree-binding")
+        _, updated, history = core.locate("AR-0001")
+        self.assertEqual(
+            ("feature/new", "new-worker", 2),
+            (updated["branch"], updated["worktree_key"], updated["task_revision"]),
+        )
+        self.assertIn("old-worker on feature/old", history)
+        self.assertIn("new-worker on feature/new", " ".join(history.split()))
+
     def write_policy_and_spec(self) -> None:
         (self.root / "task-spec-policy.json").write_text(
             json.dumps(
