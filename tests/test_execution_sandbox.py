@@ -73,7 +73,7 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
                 (root / name).mkdir()
             (root / "state" / "tasks").mkdir()
             (root / "source" / "vendor").mkdir()
-            scopes = ["tools", "state:tasks", "source:vendor"]
+            scopes: list[object] = ["tools", "state:tasks", "source:vendor"]
             regular = envelope_sandbox_mounts(
                 root, scopes, [], state_root=root / "state", source_root=root / "source"
             )
