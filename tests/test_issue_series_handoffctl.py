@@ -134,6 +134,19 @@ class IssueSeriesHandoffTest(unittest.TestCase):
         return cast(Path, path)
 
     def provision_series_barrier(self) -> None:
+        # The fixture deliberately loads an independent facade. Its injected
+        # globals and lock capability must also be used by the control store.
+        import tools.rollback_control_store as control_store
+
+        for name in (
+            "CoordinatorLockGuard",
+            "LockOwnershipError",
+            "coordinator_lock_path",
+            "locked",
+        ):
+            replacement = patch.object(control_store, name, getattr(CORE, name))
+            replacement.start()
+            self.addCleanup(replacement.stop)
         paths = {
             "CONTROL_DATABASE": "coordinator.control.sqlite3",
             "AUTHORITY_MARKER": "coordinator.authority-marker.json",
@@ -538,13 +551,12 @@ class IssueSeriesHandoffTest(unittest.TestCase):
             backend.transaction(),
         ):
             self.fail("an inactive guard cannot authorize mutation")
-        with CORE.locked(exclusive=False) as shared:
-            backend = CORE.mutating_sqlite_backend(shared)
-            with (
-                self.assertRaisesRegex(CORE.LockOwnershipError, "not exclusive"),
-                backend.transaction(),
-            ):
-                self.fail("a shared guard cannot authorize mutation")
+        with (
+            CORE.locked(exclusive=False) as shared,
+            self.assertRaisesRegex(CORE.LockOwnershipError, "not exclusive"),
+        ):
+            CORE.mutating_sqlite_backend(shared)
+            self.fail("a shared guard cannot authorize mutation")
         self.assertEqual({"AR-0001"}, {meta["id"] for _, meta, _ in CORE.all_tasks()})
 
     def test_owned_lock_rejects_invalid_guards(self) -> None:
