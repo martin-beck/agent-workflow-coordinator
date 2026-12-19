@@ -125,8 +125,8 @@ validates the complete ledger before it can commit.
 
 `handoffctl recover-worktree-binding TASK --expected-revision REV --old-branch BRANCH
 --old-worktree-key KEY --note REASON` clears a complete stale binding on an open,
-unowned task with no lease or execution reservation. Supply both `--branch` and
+unowned task with no lease or outstanding execution. Supply both `--branch` and
 `--worktree-key` to replace it instead. The command checks the exact old identity,
-rejects active identity conflicts and live retry reservations, and retains the old
+rejects active identity conflicts and live retry claims, and retains the old
 and new identities and reason in the task history. A later owner can bind a cleared
 task normally. This does not bypass execution-envelope or project binding checks.
