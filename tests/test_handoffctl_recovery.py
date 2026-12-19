@@ -56,6 +56,17 @@ class HandoffRecoveryTest(unittest.TestCase):
             BASE.CORE.mutate(args, "update")
         self.assertEqual(before, path.read_text())
 
+    def test_git_rejects_generated_private_recovery_note(self) -> None:
+        path = self.make_task()
+        before = path.read_text()
+        args = BASE.argparse.Namespace(task="AR-0001", expected_revision=1)
+        with (
+            patch.object(BASE.CORE, "apply_transition", return_value="recovered by ai" + "-ws"),
+            self.assertRaisesRegex(RuntimeError, "private host alias"),
+        ):
+            BASE.CORE.mutate(args, "repair-legacy-binding")
+        self.assertEqual(before, path.read_text())
+
     def test_recover_expired_allows_explicit_legacy_compatibility_recovery(self) -> None:
         path = self.make_task(
             status="in_progress",

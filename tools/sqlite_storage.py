@@ -94,7 +94,7 @@ def matching_history_notes(body: str, note: str) -> int:
     normalized_note = " ".join(note.split())
     pattern = re.compile(r"(?m)^- [0-9]{4}-[0-9]{2}-[0-9]{2}T[^\n]*\n(?:  [^\n]*\n)*")
     return sum(
-        " ".join(match.group().split()).endswith(": " + normalized_note)
+        " ".join(match.group().split()).split(": ", 1)[-1] == normalized_note
         for match in pattern.finditer(body)
     )
 
@@ -924,7 +924,7 @@ class SQLiteBackend:
                 body, digest, lambda value: is_private(path, value)
             )
             event_rows = connection.execute(
-                "SELECT sequence, note FROM events WHERE task_id=?", (task_id,)
+                "SELECT sequence, note, recorded_at FROM events WHERE task_id=?", (task_id,)
             ).fetchall()
             for row in event_rows:
                 note = str(row["note"])
@@ -932,6 +932,8 @@ class SQLiteBackend:
                     matches = matching_history_notes(body, note)
                     if matches != 1:
                         raise RuntimeError("ambiguous private event note requires manual recovery")
+                    if not entry.startswith(f"- {row['recorded_at']}: "):
+                        raise RuntimeError("private event timestamp does not match history")
                     event_digest = hashlib.sha256(note.encode()).hexdigest()
                     connection.execute(
                         "UPDATE events SET note=? WHERE sequence=?",

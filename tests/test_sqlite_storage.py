@@ -226,8 +226,8 @@ class SQLiteStorageTest(unittest.TestCase):
         backend = self.create([(task("AR-0001")[0], task("AR-0001")[1], "# Test\n\n" + entry)])
         with sqlite3.connect(self.database) as connection:
             connection.execute(
-                "UPDATE events SET note=? WHERE task_id=? AND revision=?",
-                ("note in /" + "home/user/private.", "AR-0001", 1),
+                "UPDATE events SET note=?, recorded_at=? WHERE task_id=? AND revision=?",
+                ("note in /" + "home/user/private.", "2026-09-08T00:00:00+00:00", "AR-0001", 1),
             )
 
         def check(_path: Path, value: str) -> bool:
@@ -307,6 +307,77 @@ class SQLiteStorageTest(unittest.TestCase):
                 "update",
             )
         self.assertEqual(before, backend.load_tasks()[0])
+
+    def test_sqlite_rejects_generated_private_recovery_note(self) -> None:
+        backend = self.create()
+        self.configure_core(backend="sqlite")
+        CORE.export_sqlite_projections()
+        before = backend.load_tasks()[0]
+        args = argparse.Namespace(task="AR-0001", expected_revision=1)
+        with (
+            patch.object(CORE, "apply_transition", return_value="recovered by ai" + "-ws"),
+            self.assertRaisesRegex(RuntimeError, "private host alias"),
+        ):
+            CORE.mutate(args, "repair-legacy-binding")
+        self.assertEqual(before, backend.load_tasks()[0])
+
+    def test_sqlite_rejects_windows_path_in_decoded_metadata(self) -> None:
+        backend = self.create()
+        self.configure_core(backend="sqlite")
+        CORE.export_sqlite_projections()
+        CORE.mutate(argparse.Namespace(task="AR-0001", owner="worker", lease_minutes=10), "claim")
+        before = backend.load_tasks()[0]
+        with self.assertRaisesRegex(RuntimeError, "Windows"):
+            CORE.mutate(
+                argparse.Namespace(
+                    task="AR-0001",
+                    owner="worker",
+                    expected_revision=2,
+                    status=None,
+                    note="Safe note.",
+                    summary="C:\\Users\\private\\file",
+                ),
+                "update",
+            )
+        self.assertEqual(before, backend.load_tasks()[0])
+
+    def test_private_history_repair_rejects_suffix_only_event_match(self) -> None:
+        entry = "- 2026-09-08T00:00:00+00:00: prefix: private /" + "home/user/file.\n"
+        path, meta, _ = task("AR-0001")
+        backend = self.create([(path, meta, entry)])
+        with sqlite3.connect(self.database) as connection:
+            connection.execute(
+                "UPDATE events SET note=?, recorded_at=? WHERE task_id=?",
+                ("private /" + "home/user/file.", "2026-09-08T00:00:00+00:00", "AR-0001"),
+            )
+        with self.assertRaisesRegex(RuntimeError, "unmatched"):
+            backend.repair_private_history(
+                "AR-0001",
+                1,
+                hashlib.sha256(entry.encode()).hexdigest(),
+                "2026-09-09",
+                lambda _path, value: "home/" in value,
+            )
+        self.assertEqual(entry, backend.load_tasks()[0][2])
+
+    def test_private_history_repair_rejects_wrong_event_timestamp(self) -> None:
+        entry = "- 2026-09-08T00:00:00+00:00: private /" + "home/user/file.\n"
+        path, meta, _ = task("AR-0001")
+        backend = self.create([(path, meta, entry)])
+        with sqlite3.connect(self.database) as connection:
+            connection.execute(
+                "UPDATE events SET note=?, recorded_at=? WHERE task_id=?",
+                ("private /" + "home/user/file.", "2026-09-09T00:00:00+00:00", "AR-0001"),
+            )
+        with self.assertRaisesRegex(RuntimeError, "timestamp"):
+            backend.repair_private_history(
+                "AR-0001",
+                1,
+                hashlib.sha256(entry.encode()).hexdigest(),
+                "2026-09-09",
+                lambda _path, value: "home/" in value,
+            )
+        self.assertEqual(entry, backend.load_tasks()[0][2])
 
     def test_sqlite_repair_command_restores_projections_and_doctor(self) -> None:
         entry = "- 2026-09-08T00:00:00+00:00: private /" + "home/user/file.\n"

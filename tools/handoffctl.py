@@ -1404,6 +1404,19 @@ def introduced_text_errors(relative: Path, previous: str, current: str) -> list[
     return errors
 
 
+def privacy_metadata_text(value: object) -> str:
+    """Scan decoded metadata values without JSON escaping hiding private paths."""
+    if isinstance(value, str):
+        return value + "\n"
+    if isinstance(value, dict):
+        return "".join(
+            privacy_metadata_text(key) + privacy_metadata_text(item) for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return "".join(privacy_metadata_text(item) for item in value)
+    return ""
+
+
 def field_errors(path: Path, meta: Meta) -> list[str]:
     errors = [f"{path.name}: missing {name}" for name in REQ if name not in meta]
     errors.extend(f"{path.name}: unknown field {name}" for name in set(meta) - FIELDS)
@@ -3539,14 +3552,14 @@ def mutate_sqlite(  # noqa: C901
 
     def transition(meta: Meta, tasks: list[Task]) -> tuple[str, str]:
         require_policy_unchanged(ROOT, selected_policy)
-        prior_meta = json.dumps(meta, sort_keys=True)
+        prior_meta = privacy_metadata_text(meta)
         prior_body = next(item[2] for item in tasks if item[1]["id"] == args.task)
         note = apply_transition(args, kind, meta, tasks, selected_policy)
         validated = al.next_revision_projection(meta)
         candidate_body = _transition_note(prior_body, note, at)
         relative = selected[0].relative_to(ROOT)
         previous_text = prior_meta + prior_body
-        candidate_text = json.dumps(validated, sort_keys=True) + candidate_body
+        candidate_text = privacy_metadata_text(validated) + candidate_body
         privacy = introduced_text_errors(relative, previous_text, candidate_text)
         privacy.extend(private_text_errors(relative, note))
         if privacy:
