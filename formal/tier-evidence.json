@@ -58,6 +58,7 @@
         "HandoffctlSlice-accept",
         "HandoffctlSlice-bind-spec",
         "HandoffctlSlice-bind-worktree",
+        "HandoffctlSlice-recover-worktree-binding",
         "HandoffctlSlice-bind-envelope",
         "HandoffctlSlice-recover_expired",
         "HandoffctlSlice-recover-execution",

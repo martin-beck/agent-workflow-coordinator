@@ -15,6 +15,7 @@ from unittest.mock import patch
 from fixture_ids import project_uuid
 
 from tools import handoffctl as core
+from tools import worktree_binding_recovery as binding_recovery
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -143,6 +144,7 @@ class BindSpecTests(unittest.TestCase):
             patch.object(core, "sync_replica_before_write"),
             patch.object(core, "push_replica"),
             patch.object(core, "commit", side_effect=RuntimeError("fixture failure")),
+            patch.object(binding_recovery, "require_product_worktree"),
         ):
             before = path.read_bytes()
             with self.assertRaisesRegex(RuntimeError, "fixture failure"):
@@ -152,6 +154,7 @@ class BindSpecTests(unittest.TestCase):
             patch.object(core, "sync_replica_before_write"),
             patch.object(core, "push_replica"),
             patch.object(core, "commit", return_value=True),
+            patch.object(binding_recovery, "require_product_worktree"),
         ):
             core.mutate(args, "recover-worktree-binding")
         _, updated, history = core.locate("AR-0001")

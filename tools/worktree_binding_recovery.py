@@ -26,6 +26,17 @@ def require_recoverable(runtime: Any, args: Any, meta: dict[str, Any]) -> None:
     if meta.get("claim_process") is not None:
         raise RuntimeError("binding recovery requires a cleared worker identity")
     runtime.require_no_execution_reservation(meta)
+    if any(
+        meta.get(field) is not None
+        for field in (
+            "execution_envelope_ref",
+            "execution_envelope_revision",
+            "execution_envelope_task_revision",
+            "execution_envelope_digest",
+            "execution_envelope",
+        )
+    ):
+        raise RuntimeError("binding recovery cannot redirect an existing execution envelope")
     if not runtime.valid_binding_branch(args.old_branch) or not runtime.valid_binding_worktree(
         args.old_worktree_key
     ):
@@ -35,6 +46,33 @@ def require_recoverable(runtime: Any, args: Any, meta: dict[str, Any]) -> None:
         args.old_worktree_key,
     ):
         raise RuntimeError("retained worktree identity does not match")
+
+
+def require_product_worktree(runtime: Any, args: Any) -> None:
+    """Require the exact direct child to be a registered product worktree on the branch."""
+    settings = runtime.config()
+    projects_root = Path(str(settings["projects_root"]))
+    product = projects_root / str(settings["product_worktree"])
+    target = projects_root / args.worktree_key
+    with runtime.change_drift.bound_worktree(
+        {"worktree_key": args.worktree_key}, projects_root, str(settings["product_worktree"])
+    ) as descriptor:
+        listed = runtime.run(["git", "-C", str(product), "worktree", "list", "--porcelain"])
+        matches = [
+            (path, branch)
+            for path, _head, branch in runtime.parse_worktree_listing(listed.stdout)
+            if path.resolve() == target.resolve()
+        ]
+        if len(matches) != 1 or matches[0][1] != args.branch:
+            raise RuntimeError(
+                "replacement must be the configured product worktree on the requested branch"
+            )
+        actual = runtime.run(
+            ["git", "-C", str(descriptor), "symbolic-ref", "--short", "-q", "HEAD"],
+            check=False,
+        )
+        if actual.returncode != 0 or actual.stdout.strip() != args.branch:
+            raise RuntimeError("replacement worktree branch does not match the requested branch")
 
 
 def recover(namespace: dict[str, Any], args: Any, meta: dict[str, Any], tasks: list[Any]) -> str:
@@ -52,6 +90,8 @@ def recover(namespace: dict[str, Any], args: Any, meta: dict[str, Any], tasks: l
         raise RuntimeError("replacement worktree identity conflicts with an active task")
     if (args.branch, args.worktree_key) == (args.old_branch, args.old_worktree_key):
         raise RuntimeError("replacement worktree identity must differ")
+    if args.branch:
+        require_product_worktree(runtime, args)
     if not isinstance(args.note, str) or not args.note.strip() or len(args.note) > 500:
         raise RuntimeError("binding recovery requires a bounded nonempty note")
     if (

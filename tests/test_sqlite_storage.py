@@ -25,6 +25,7 @@ from unittest.mock import patch
 from fixture_ids import project_uuid
 
 from tools import change_drift
+from tools import worktree_binding_recovery as binding_recovery
 from tools.sqlite_storage import (
     SQLiteAuthorityBinding,
     SQLiteBackend,
@@ -258,10 +259,11 @@ class SQLiteStorageTest(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(RuntimeError):
                 CORE.mutate(binding_recovery_args(**changes), "recover-worktree-binding")
             self.assertEqual(1, backend.load_tasks()[0][1]["task_revision"])
-        CORE.mutate(
-            binding_recovery_args(branch="feature/new", worktree_key="new-worker"),
-            "recover-worktree-binding",
-        )
+        with patch.object(binding_recovery, "require_product_worktree"):
+            CORE.mutate(
+                binding_recovery_args(branch="feature/new", worktree_key="new-worker"),
+                "recover-worktree-binding",
+            )
         _, updated, body = backend.load_tasks()[0]
         self.assertEqual(
             ("feature/new", "new-worker", 2),
