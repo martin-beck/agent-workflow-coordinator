@@ -5,6 +5,12 @@
 
 import sys
 
+if __name__ in {"__main__", "handoffctl"}:
+    existing = sys.modules.get("tools.handoffctl")
+    if existing is not None and existing is not sys.modules[__name__]:
+        raise RuntimeError("conflicting handoffctl module instances")
+    sys.modules["tools.handoffctl"] = sys.modules[__name__]
+
 if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[1] == "fast":
     from fast_receipt_socket import try_socket_fast  # type: ignore[import-not-found]
 
@@ -514,7 +520,11 @@ def mutating_sqlite_backend(
     project_id = str(binding["project_id"])
     control = SQLiteRollbackControlStore(CONTROL_DATABASE, project_id, DATABASE)
     session = SQLiteBarrierSessionStore(control)
-    admitted = session.snapshot()
+    if common_guard is None:
+        admitted = session.snapshot()
+    else:
+        with session.lock_owned_by_caller(common_guard):
+            admitted = session.snapshot_owned_by_caller()
     if admitted is None:
         raise RuntimeError("durable barrier session is missing")
     fence = MutationFence(

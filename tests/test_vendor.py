@@ -426,6 +426,154 @@ exec "$@"
             }.issubset(sources)
         )
 
+    def test_vendored_sqlite_issue_series_create_with_provisioned_barrier(self) -> None:
+        product = Path(self.temporary.name) / "product"
+        product.mkdir()
+        for repository, remote in (
+            (self.target, "https://github.com/owner/state.git"),
+            (product, "https://github.com/owner/product.git"),
+        ):
+            subprocess.run(["git", "init", "-q", str(repository)], check=True)  # noqa: S603, S607
+            subprocess.run(  # noqa: S603
+                ["git", "-C", str(repository), "remote", "add", "origin", remote],  # noqa: S607
+                check=True,
+            )
+        with patch("builtins.print"):
+            VENDOR.sync(ROOT, self.target, CURRENT_VERSION, "e" * 40)
+        cli = [sys.executable, str(self.target / "tools/handoffctl")]
+        init = subprocess.run(  # noqa: S603
+            [
+                *cli,
+                "init",
+                "--state-repository",
+                "owner/state",
+                "--product-repository",
+                "owner/product",
+                "--project-name",
+                "test-project",
+                "--project-title",
+                "Test Project",
+                "--backend",
+                "sqlite",
+            ],
+            cwd=self.target,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, init.returncode, init.stdout + init.stderr)
+        manifest = self.target / "series.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "repository": "github.com/owner/product",
+                    "issue": {"number": 42, "url": "https://github.com/owner/product/issues/42"},
+                    "issue_digest": "sha256:" + "a" * 64,
+                    "members": [
+                        {
+                            "id": "AR-9000",
+                            "short_title": "Create records",
+                            "scope": "Create records",
+                            "acceptance": "Tests pass",
+                            "ownership": "Coordinator",
+                            "depends_on": [],
+                        }
+                    ],
+                    "finalizer": "AR-9000",
+                }
+            )
+        )
+        plan = subprocess.run(  # noqa: S603
+            [*cli, "issue-series", "plan", "--manifest", str(manifest)],
+            cwd=self.target,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, plan.returncode, plan.stdout + plan.stderr)
+        digest = json.loads(plan.stdout)["current_state_digest"]
+        created = subprocess.run(  # noqa: S603
+            [
+                *cli,
+                "issue-series",
+                "create",
+                "--manifest",
+                str(manifest),
+                "--expected-state-digest",
+                digest,
+            ],
+            cwd=self.target,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, created.returncode, created.stdout + created.stderr)
+        self.assertTrue((self.target / "tasks/AR-9000.md").is_file())
+        value = json.loads(manifest.read_text())
+        value["issue"]["number"] = 43
+        value["issue"]["url"] = "https://github.com/owner/product/issues/43"
+        value["members"][0]["id"] = "AR-9001"
+        value["finalizer"] = "AR-9001"
+        manifest.write_text(json.dumps(value))
+        stale = subprocess.run(  # noqa: S603
+            [
+                *cli,
+                "issue-series",
+                "create",
+                "--manifest",
+                str(manifest),
+                "--expected-state-digest",
+                digest,
+            ],
+            cwd=self.target,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(0, stale.returncode)
+        self.assertIn("STALE_STATE", stale.stdout + stale.stderr)
+        self.assertFalse((self.target / "tasks/AR-9001.md").exists())
+        fresh = subprocess.run(  # noqa: S603
+            [*cli, "issue-series", "plan", "--manifest", str(manifest)],
+            cwd=self.target,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, fresh.returncode, fresh.stdout + fresh.stderr)
+        fresh_digest = json.loads(fresh.stdout)["current_state_digest"]
+        command = [
+            *cli,
+            "issue-series",
+            "create",
+            "--manifest",
+            str(manifest),
+            "--expected-state-digest",
+            fresh_digest,
+        ]
+        contenders = [
+            subprocess.Popen(  # noqa: S603
+                command,
+                cwd=self.target,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(2)
+        ]
+        results = [process.communicate(timeout=30) for process in contenders]
+        self.assertEqual([0, 1], sorted(process.returncode for process in contenders), results)
+        self.assertTrue((self.target / "tasks/AR-9001.md").is_file())
+
+    def test_direct_and_package_import_conflict_fails_closed(self) -> None:
+        code = 'import sys; import tools.handoffctl; sys.path.insert(0, "tools"); import handoffctl'
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=30
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("conflicting handoffctl module instances", result.stderr)
+
     def test_synced_runtime_passes_full_initialized_state_validation(self) -> None:
         product = Path(self.temporary.name) / "product"
         product.mkdir()
