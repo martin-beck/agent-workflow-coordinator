@@ -264,6 +264,20 @@ def errors(value: object) -> list[str]:
     return result
 
 
+def require_no_execution_reservation(meta: dict[str, Any]) -> None:
+    if meta.get("execution_reservation") is not None:
+        raise RuntimeError("EXECUTION_RECOVERY_REQUIRED: task has a bound execution reservation")
+
+
+def require_fresh_envelope(meta: dict[str, Any]) -> None:
+    if meta.get("execution_envelope_rebind_required"):
+        raise RuntimeError("execution requires a newly bound execution envelope")
+
+
+def bound_envelope(meta: dict[str, Any]) -> None:
+    meta.pop("execution_envelope_rebind_required", None)
+
+
 def valid_binding(meta: dict[str, Any]) -> bool:
     """Accept no envelope binding fields or one complete, correctly typed binding."""
     envelope = (
@@ -273,6 +287,10 @@ def valid_binding(meta: dict[str, Any]) -> bool:
         meta.get("execution_envelope_digest"),
         meta.get("execution_envelope"),
     )
+    if "execution_envelope_rebind_required" in meta:
+        return meta["execution_envelope_rebind_required"] is True and not any(
+            value is not None for value in envelope
+        )
     return not any(value is not None for value in envelope) or (
         isinstance(envelope[0], str)
         and REF.fullmatch(envelope[0]) is not None

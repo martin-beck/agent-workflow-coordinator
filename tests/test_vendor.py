@@ -273,7 +273,14 @@ exit 2
             # while retaining the real Python attester invocation.
             "python3": """#!/bin/sh
 case "$1" in
-  */tools/tlc_runner.py) exit 0 ;;
+  */tools/tlc_runner.py)
+    case "$*" in
+      *HandoffctlRecoveryClear.cfg*)
+        echo "Error: Invariant RecoveryClearIsUnreachable is violated."; exit 12 ;;
+      *HandoffctlRecoveryReplacement.cfg*)
+        echo "Error: Invariant RecoveryReplacementIsUnreachable is violated."; exit 12 ;;
+    esac
+    exit 0 ;;
 esac
 exec /usr/bin/python3 "$@"
 """,

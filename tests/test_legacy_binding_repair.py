@@ -8,8 +8,34 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from tools import execution_envelope
 from tools import handoffctl as h
 from tools import worktree_binding_recovery as recovery
+
+
+def bound_envelope() -> dict[str, object]:
+    envelope = {
+        "schema_version": 1,
+        "envelope_id": "AR-0001-e1",
+        "envelope_revision": 1,
+        "task": "AR-0001",
+        "task_revision": 1,
+        "spec_ref": "spec.json",
+        "spec_revision": 1,
+        "outputs": [{"id": "output", "description": "bounded output"}],
+        "non_goals": ["no expansion"],
+        "path_scope": {"read": ["src"], "write": ["src"]},
+        "command_classes": {"test": {"allowed": True}},
+        "evidence": [{"id": "tests", "class": "contract-test", "required": True}],
+        "stop_conditions": [{"id": "stop", "kind": "deny"}],
+    }
+    return {
+        "execution_envelope_ref": "envelopes/AR-0001-e1.json",
+        "execution_envelope_revision": 1,
+        "execution_envelope_task_revision": 1,
+        "execution_envelope_digest": execution_envelope.canonical_digest(envelope),
+        "execution_envelope": envelope,
+    }
 
 
 class LegacyBindingRepairTests(unittest.TestCase):
@@ -141,6 +167,32 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
             value = {**self.meta, **change}
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 h.apply_recover_worktree_binding(self.args, value, [])
+
+    def test_retirement_requires_coherent_envelope_and_preserves_audit(self) -> None:
+        binding = bound_envelope()
+        for field, invalid in (
+            ("execution_envelope_digest", "sha256:" + "0" * 64),
+            ("execution_envelope_revision", 2),
+            ("execution_envelope_task_revision", 2),
+            ("execution_envelope", {}),
+        ):
+            value = {**self.meta, **binding, field: invalid}
+            before = dict(value)
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, "incoherent"):
+                h.apply_recover_worktree_binding(self.args, value, [])
+            self.assertEqual(before, value)
+        value = {**self.meta, **binding}
+        note = h.apply_recover_worktree_binding(self.args, value, [])
+        self.assertTrue(value["execution_envelope_rebind_required"])
+        self.assertTrue(execution_envelope.valid_binding(value))
+        self.assertIn(str(binding["execution_envelope_ref"]), note)
+        self.assertIn(str(binding["execution_envelope_digest"]), note)
+        with self.assertRaisesRegex(RuntimeError, "newly bound"):
+            execution_envelope.require_fresh_envelope(value)
+        self.assertFalse(execution_envelope.valid_binding({**value, **binding}))
+        self.assertFalse(
+            execution_envelope.valid_binding({**value, "execution_envelope_rebind_required": False})
+        )
 
     def test_replacement_is_registered_product_checkout_on_exact_branch(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

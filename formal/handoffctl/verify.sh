@@ -168,6 +168,27 @@ run_model() {
     printf "%s success\n" "${model}" >> "${MANIFEST}"
 }
 
+run_recovery_witness() {
+    local name="$1" invariant="$2" remaining status
+    local output="${TEMP_DIR}/${name}.log"
+    remaining="$(remaining_seconds)"
+    status=0
+    timeout --foreground --signal=TERM --kill-after=5s "${remaining}" \
+        python3 "${SPEC_DIR}/../../tools/tlc_runner.py" \
+        --jar "${JAR}" --model "${SPEC_DIR}/Handoffctl.tla" \
+        --config "${SPEC_DIR}/reachability/${name}.cfg" \
+        --metadir "${TEMP_DIR}/${name}-states" --workspace "${TEMP_DIR}" \
+        --storage-max "${TLC_STORAGE_MAX:-2G}" \
+        --storage-reserve "${TLC_STORAGE_RESERVE:-256M}" \
+        --timeout-seconds "${remaining}" "${RUNNER_ADMISSION_ARGS[@]}" \
+        > "${output}" 2>&1 || status="$?"
+    cat "${output}"
+    if [[ "${status}" != 12 ]] || ! grep -Fq "Invariant ${invariant} is violated" "${output}"; then
+        echo "Missing recovery reachability witness: ${name} (exit ${status})" >&2
+        return 1
+    fi
+}
+
 if [[ "${TIER}" == "portable-smoke" ]]; then
     # Smoke is deliberately non-exhaustive and never produces full evidence.
     run_model HandoffctlBinding
@@ -195,6 +216,8 @@ elif [[ "${TIER}" == "pr-publication" ]]; then
     run_model HandoffctlAutonomyLimits
     run_model HandoffctlLiveness Handoffctl
     run_model HandoffctlRecovery
+    run_recovery_witness HandoffctlRecoveryClear RecoveryClearIsUnreachable
+    run_recovery_witness HandoffctlRecoveryReplacement RecoveryReplacementIsUnreachable
 else
     run_model HandoffctlBinding
     run_model HandoffctlLocks
@@ -221,6 +244,8 @@ else
         run_model "HandoffctlSlice-${operation_name}" "${slice}" "${slice}.cfg"
     done
     run_model HandoffctlRecovery
+    run_recovery_witness HandoffctlRecoveryClear RecoveryClearIsUnreachable
+    run_recovery_witness HandoffctlRecoveryReplacement RecoveryReplacementIsUnreachable
 fi
 timeout --foreground --signal=TERM --kill-after=5s "$(remaining_seconds)" \
     python3 "${SPEC_DIR}/attest.py" --tier "${TIER}" --output "${ATTESTATION}" --jar "${JAR}" --manifest "${MANIFEST}" --execution-classification "${EXECUTION_CLASSIFICATION}" --budget-seconds "${DECLARED_BUDGET_SECONDS}" --started-epoch "${START_EPOCH_SECONDS}" \

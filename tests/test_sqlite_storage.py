@@ -23,6 +23,7 @@ from typing import Any, Literal
 from unittest.mock import patch
 
 from fixture_ids import project_uuid
+from test_legacy_binding_repair import bound_envelope
 
 from tools import change_drift
 from tools import worktree_binding_recovery as binding_recovery
@@ -248,7 +249,10 @@ def binding_recovery_args(**changes: object) -> argparse.Namespace:
 class SQLiteStorageTest(unittest.TestCase):
     def test_binding_recovery_sqlite_audit_and_exact_fences(self) -> None:
         self.configure_core(backend="sqlite")
-        backend = self.create([task("AR-0001", branch="feature/old", worktree_key="old-worker")])
+        binding = bound_envelope()
+        item = task("AR-0001", branch="feature/old", worktree_key="old-worker")
+        item[1].update(binding)
+        backend = self.create([item])
         CORE.export_sqlite_projections()
         for changes in (
             {"expected_revision": 2},
@@ -272,6 +276,12 @@ class SQLiteStorageTest(unittest.TestCase):
         self.assertIn("old-worker on feature/old", body)
         self.assertIn("new-worker on feature/new", " ".join(body.split()))
         self.assertIn("verified inactive", body)
+        self.assertIn(str(binding["execution_envelope_digest"]), body)
+        self.assertIn(str(binding["execution_envelope_ref"]), body)
+        self.assertTrue(updated["execution_envelope_rebind_required"])
+        self.assertNotIn("execution_envelope", updated)
+        with self.assertRaisesRegex(RuntimeError, "newly bound"):
+            CORE.run_envelope_timeout(argparse.Namespace(task="AR-0001"))
         projection = (self.tasks / "AR-0001-test.md").read_bytes()
         CORE.export_sqlite_projections()
         self.assertEqual(projection, (self.tasks / "AR-0001-test.md").read_bytes())

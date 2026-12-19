@@ -26,17 +26,6 @@ def require_recoverable(runtime: Any, args: Any, meta: dict[str, Any]) -> None:
     if meta.get("claim_process") is not None:
         raise RuntimeError("binding recovery requires a cleared worker identity")
     runtime.require_no_execution_reservation(meta)
-    if any(
-        meta.get(field) is not None
-        for field in (
-            "execution_envelope_ref",
-            "execution_envelope_revision",
-            "execution_envelope_task_revision",
-            "execution_envelope_digest",
-            "execution_envelope",
-        )
-    ):
-        raise RuntimeError("binding recovery cannot redirect an existing execution envelope")
     if not runtime.valid_binding_branch(args.old_branch) or not runtime.valid_binding_worktree(
         args.old_worktree_key
     ):
@@ -101,10 +90,47 @@ def recover(namespace: dict[str, Any], args: Any, meta: dict[str, Any], tasks: l
     ):
         raise RuntimeError("binding recovery note must be a single privacy-safe line")
     runtime.retry_circuit.require_no_live_reservation(meta, runtime.now())
+    retired = retire_envelope(runtime, meta)
     meta.update(branch=args.branch, worktree_key=args.worktree_key)
     new_key = args.worktree_key or "none"
     new_branch = args.branch or "none"
     return (
         f"Recovered worktree binding {args.old_worktree_key} on {args.old_branch} to "
-        f"{new_key} on {new_branch}: {args.note.strip()}"
+        f"{new_key} on {new_branch}: {args.note.strip()}{retired}"
+    )
+
+
+def retire_envelope(runtime: Any, meta: dict[str, Any]) -> str:
+    """Record the old immutable authority and require a freshly bound envelope."""
+    fields = (
+        "execution_envelope_ref",
+        "execution_envelope_revision",
+        "execution_envelope_task_revision",
+        "execution_envelope_digest",
+        "execution_envelope",
+    )
+    if not any(meta.get(field) is not None for field in fields):
+        return ""
+    envelope = meta.get("execution_envelope")
+    if (
+        not runtime.execution_envelope.valid_binding(meta)
+        or not isinstance(envelope, dict)
+        or runtime.execution_envelope.errors(envelope)
+        or runtime.execution_envelope.canonical_digest(envelope)
+        != meta.get("execution_envelope_digest")
+        or envelope.get("task") != meta.get("id")
+        or envelope.get("envelope_revision") != meta.get("execution_envelope_revision")
+        or envelope.get("task_revision") != meta.get("execution_envelope_task_revision")
+    ):
+        raise RuntimeError("cannot retire an incoherent execution envelope")
+    reference = meta["execution_envelope_ref"]
+    digest = meta["execution_envelope_digest"]
+    revision = meta["execution_envelope_revision"]
+    task_revision = meta["execution_envelope_task_revision"]
+    for field in fields:
+        meta.pop(field, None)
+    meta["execution_envelope_rebind_required"] = True
+    return (
+        f"; retired envelope {reference} revision {revision} task revision {task_revision}"
+        f" digest {digest}; fresh envelope binding required"
     )

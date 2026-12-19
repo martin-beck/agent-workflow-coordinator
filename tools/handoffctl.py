@@ -343,6 +343,7 @@ FIELDS = set(REQ) | {
     "execution_envelope_task_revision",
     "execution_envelope_digest",
     "execution_envelope",
+    "execution_envelope_rebind_required",
     "execution_reservation",
     "execution_result",
     "execution_abandonments",
@@ -1497,8 +1498,7 @@ def live_execution_reservation(meta: Meta) -> Meta | None:
 
 
 def require_no_execution_reservation(meta: Meta) -> None:
-    if meta.get("execution_reservation") is not None:
-        raise RuntimeError("EXECUTION_RECOVERY_REQUIRED: task has a bound execution reservation")
+    execution_envelope.require_no_execution_reservation(meta)
 
 
 def reference_errors(path: Path, meta: Meta) -> list[str]:
@@ -2924,6 +2924,7 @@ def apply_bind_envelope(args: argparse.Namespace, meta: Meta) -> str:
         execution_envelope_digest=actual_digest,
         execution_envelope=envelope,
     )
+    execution_envelope.bound_envelope(meta)
     return f"Bound execution envelope {args.envelope_ref} revision {args.envelope_revision}."
 
 
@@ -4209,6 +4210,7 @@ def run_envelope_timeout(args: argparse.Namespace) -> float | None:
     """Require envelope admission for a bound task and return its timeout cap."""
     with locked(exclusive=False, phase="run_envelope_check"):
         _, meta, _ = locate(args.task)
+        execution_envelope.require_fresh_envelope(meta)
         has_envelope = "execution_envelope_ref" in meta
     command_class = getattr(args, "command_class", None)
     if has_envelope and command_class is None:

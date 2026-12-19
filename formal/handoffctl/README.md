@@ -47,7 +47,8 @@ authoritative revision, task status and owner unchanged.
 | `recover-expired` | expired `in_progress` | exact revision; a verified claim-time worker identity must now be absent unless a validated exact-current session exists; pre-identity records require explicit `--allow-legacy-without-identity` | `open`, ownership cleared; restores `next_action` only from an exact-current session snapshot |
 | `run` record | `in_progress`, unexpired | owner and current revision | bounded result recorded |
 
-The recovery reachability configurations in `reachability/` deliberately negate
+The publication and exhaustive tiers run both recovery reachability configurations
+through the bounded runner. The configurations in `reachability/` deliberately negate
 the success condition: TLC must report the named invariant violation for each
 clear and replacement scenario. They are diagnostic witnesses, not passing
 safety models or evidence of Python-to-model refinement.

@@ -298,8 +298,10 @@ class ExecutionEnvelopeLifecycleTest(HandoffTest):
             envelope_ref="envelopes/AR-0001-e1.json",
             envelope_revision=1,
         )
+        meta["execution_envelope_rebind_required"] = True
         with patch.object(CORE.execution_envelope, "load", return_value=(envelope, "ignored", [])):
             self.assertIn("Bound execution envelope", CORE.apply_bind_envelope(bind, meta))
+            self.assertNotIn("execution_envelope_rebind_required", meta)
             with self.assertRaisesRegex(CORE.IdempotentMutationError, "already bound"):
                 CORE.apply_bind_envelope(bind, meta)
         changed = argparse.Namespace(**vars(bind))

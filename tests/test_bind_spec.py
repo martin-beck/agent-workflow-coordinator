@@ -13,6 +13,7 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from fixture_ids import project_uuid
+from test_legacy_binding_repair import bound_envelope
 
 from tools import handoffctl as core
 from tools import worktree_binding_recovery as binding_recovery
@@ -130,6 +131,8 @@ class BindSpecTests(unittest.TestCase):
             branch="feature/old",
             worktree_key="old-worker",
         )
+        binding = bound_envelope()
+        meta.update(binding)
         core.write_task(path, meta, body)
         args = argparse.Namespace(
             task="AR-0001",
@@ -164,6 +167,12 @@ class BindSpecTests(unittest.TestCase):
         )
         self.assertIn("old-worker on feature/old", history)
         self.assertIn("new-worker on feature/new", " ".join(history.split()))
+        self.assertIn(str(binding["execution_envelope_digest"]), history)
+        self.assertIn(str(binding["execution_envelope_ref"]), history)
+        self.assertTrue(updated["execution_envelope_rebind_required"])
+        self.assertNotIn("execution_envelope", updated)
+        with self.assertRaisesRegex(RuntimeError, "newly bound"):
+            core.run_envelope_timeout(argparse.Namespace(task="AR-0001"))
 
     def write_policy_and_spec(self) -> None:
         (self.root / "task-spec-policy.json").write_text(
