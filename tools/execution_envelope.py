@@ -633,7 +633,7 @@ def preflight(  # noqa: C901 - root validation and capability gates are fail-clo
     )
 
 
-def sandboxed_envelope_command(args: Any) -> list[str]:
+def sandboxed_envelope_command(args: Any) -> list[str]:  # noqa: C901
     """Confine a bound command to its declared writable worktree paths."""
     worktree = getattr(args, "_envelope_worktree", None)
     write_scope = getattr(args, "_envelope_write_scope", None)
@@ -641,34 +641,76 @@ def sandboxed_envelope_command(args: Any) -> list[str]:
     git_metadata = bool(getattr(args, "_envelope_git_metadata", False))
     state_root = getattr(args, "_envelope_state_root", None)
     source_root = getattr(args, "_envelope_source_root", None)
+    credential_fd = getattr(args, "credential_fd", None)
     if (
         not isinstance(worktree, str)
         or not isinstance(write_scope, list)
         or not isinstance(read_scope, list)
     ):
+        if credential_fd is not None:
+            raise RuntimeError("credential handoff requires an authorized execution envelope")
         return list(args.command)
+    if credential_fd is not None:
+        if args.command_class != "git-publication" or not getattr(args, "_envelope_network", False):
+            raise RuntimeError("credential handoff requires authorized git-publication network")
+        if type(credential_fd) is not int or credential_fd < 3:
+            raise RuntimeError("credential handoff fd must be an inherited descriptor >= 3")
+        if not args.command or args.command[0] != "/worktree/state/tools/credential_exec.py":
+            raise RuntimeError(
+                "credential handoff requires credential_exec.py as command entrypoint"
+            )
+        if len(args.command) < 4 or args.command[1:3] != ["--credential-fd", str(credential_fd)]:
+            raise RuntimeError("credential handoff descriptor must match helper arguments")
     if shutil.which("bwrap") is None:
         raise RuntimeError("execution envelope sandbox requires bubblewrap (bwrap)")
     root = Path(worktree).absolute()
     root_fd = getattr(args, "_envelope_worktree_fd", None)
-    if type(root_fd) is int and root_fd >= 0 and state_root is None:
-        mounts = [(str(relative), Path(), "--ro-bind") for relative in read_scope]
-        if git_metadata:
-            mounts.append((".git", Path(), "--ro-bind"))
-        mounts.extend([(str(relative), Path(), "--bind") for relative in write_scope])
-    else:
-        mounts = envelope_sandbox_mounts(
-            root,
-            read_scope,
-            write_scope,
-            git_metadata=git_metadata,
-            state_root=Path(state_root) if isinstance(state_root, str) else None,
-            source_root=Path(source_root) if isinstance(source_root, str) else None,
+    publication_cwd = credential_fd is not None
+    mounts = envelope_sandbox_mounts(
+        root,
+        read_scope,
+        write_scope,
+        git_metadata=git_metadata,
+        state_root=Path(state_root) if isinstance(state_root, str) else None,
+        source_root=Path(source_root) if isinstance(source_root, str) else None,
+        product_rooted=publication_cwd,
+    )
+    if git_metadata and (root / ".git").is_file():
+        raise RuntimeError(
+            "linked worktree publication requires a scoped Git metadata projection; "
+            "use an independently cloned repository until that projection is available"
         )
+    if credential_fd is not None:
+        if not isinstance(state_root, str):
+            raise RuntimeError("credential handoff requires the trusted state root")
+        helper = envelope_scope_path(Path(state_root), "tools/credential_exec.py")
+        mounts.append(("state/tools/credential_exec.py", helper, "--ro-bind"))
     targets = {Path("/worktree")}
+    if publication_cwd:
+        targets.add(Path("/worktree/product"))
     for relative, _candidate, _flag in mounts:
-        targets.update((Path("/worktree") / relative).parents)
+        targets.update(
+            (Path(relative) if relative.startswith("/") else Path("/worktree") / relative).parents
+        )
     command = sandbox_base_command(network=getattr(args, "_envelope_network", False))
+    command.extend(["--symlink", "usr/bin", "/bin"])
+    if getattr(args, "_envelope_network", False):
+        command.extend(
+            [
+                "--dir",
+                "/etc",
+                "--dir",
+                "/etc/ssl",
+                "--dir",
+                "/etc/ssl/certs",
+                "--setenv",
+                "SSL_CERT_FILE",
+                "/etc/ssl/certs/ca-certificates.crt",
+                "--setenv",
+                "GIT_SSL_CAINFO",
+                "/etc/ssl/certs/ca-certificates.crt",
+            ]
+        )
     for directory in sorted(
         (path for path in targets if path != Path("/")), key=lambda path: len(path.parts)
     ):
@@ -677,9 +719,16 @@ def sandboxed_envelope_command(args: Any) -> list[str]:
         "root": str(root),
         "root_fd": root_fd,
         "mounts": [
-            {"relative": relative, "destination": f"/worktree/{relative}", "mode": flag}
-            for relative, _candidate, flag in mounts
+            {
+                "relative": relative,
+                "source": str(candidate),
+                "destination": relative if relative.startswith("/") else f"/worktree/{relative}",
+                "mode": flag,
+            }
+            for relative, candidate, flag in mounts
         ],
+        "network": bool(getattr(args, "_envelope_network", False)),
+        "cwd": "/worktree/product" if publication_cwd else "/worktree",
     }
     launcher = (
         "import sys; sys.path.insert(0, sys.argv[1]); "
@@ -704,6 +753,7 @@ def envelope_sandbox_mounts(
     git_metadata: bool = False,
     state_root: Path | None = None,
     source_root: Path | None = None,
+    product_rooted: bool = False,
 ) -> list[tuple[str, Path, str]]:
     """Return read-only and writable project mounts for one envelope execution."""
     roots = {"product": root}
@@ -723,7 +773,11 @@ def envelope_sandbox_mounts(
             relative = "."
         if root_name not in roots:
             raise RuntimeError("execution envelope path scope has an unavailable root")
-        destination = f"{root_name}/{relative}" if separator or selector_root else relative
+        destination = (
+            f"{root_name}/{relative}"
+            if separator or selector_root or (root_name == "product" and product_rooted)
+            else relative
+        )
         source = (
             roots[root_name] if relative == "." else envelope_scope_path(roots[root_name], relative)
         )
@@ -884,7 +938,7 @@ def _open_scope_fd(root_fd: int, relative: str) -> int:
         raise
 
 
-def _run_sandbox_helper() -> None:
+def _run_sandbox_helper() -> None:  # noqa: C901 -- descriptor-bound sandbox setup.
     """Open sources by descriptor, then exec Bubblewrap with descriptor mounts."""
     if len(sys.argv) < 4 or sys.argv[3] != "--":
         raise RuntimeError("sandbox helper arguments are invalid")
@@ -907,12 +961,39 @@ def _run_sandbox_helper() -> None:
                 continue
             opened.append(fd)
             command.extend(["--ro-bind-fd", str(fd), runtime_destination])
+        if specification.get("network"):
+            for source in (
+                "/etc/resolv.conf",
+                "/etc/hosts",
+                "/etc/nsswitch.conf",
+                "/etc/ssl/certs/ca-certificates.crt",
+            ):
+                try:
+                    fd = _open_path(Path(source).resolve(strict=True))
+                except FileNotFoundError:
+                    continue
+                opened.append(fd)
+                command.extend(["--ro-bind-fd", str(fd), source])
         for mount in specification["mounts"]:
-            fd = (
-                _open_scope_fd(root_fd, str(mount["relative"]))
-                if type(root_fd) is int and root_fd >= 0
-                else _open_scope_path(root, str(mount["relative"]))
-            )
+            mount_source = Path(mount.get("source", root / mount["relative"]))
+            try:
+                relative = mount_source.relative_to(root)
+            except ValueError:
+                fd = _open_path(mount_source)
+            else:
+                if str(relative) == ".":
+                    fd = (
+                        os.dup(root_fd)
+                        if type(root_fd) is int and root_fd >= 0
+                        else _open_path(root)
+                    )
+                    os.set_inheritable(fd, True)
+                else:
+                    fd = (
+                        _open_scope_fd(root_fd, str(relative))
+                        if type(root_fd) is int and root_fd >= 0
+                        else _open_scope_path(root, str(relative))
+                    )
             opened.append(fd)
             command.extend(
                 [
@@ -921,7 +1002,7 @@ def _run_sandbox_helper() -> None:
                     str(mount["destination"]),
                 ]
             )
-        command.extend(["--chdir", "/worktree", "--", *sys.argv[4:]])
+        command.extend(["--chdir", str(specification.get("cwd", "/worktree")), "--", *sys.argv[4:]])
         bwrap = shutil.which("bwrap")
         if bwrap is None:
             raise RuntimeError("execution envelope sandbox requires bubblewrap (bwrap)")

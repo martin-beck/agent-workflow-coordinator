@@ -713,6 +713,7 @@ exec "$@"
             {destination for _, destination in VENDOR.SOURCE_FILES}, set(lock["files"])
         )
         self.assertTrue(os.access(self.target / "tools/handoffctl", os.X_OK))
+        self.assertTrue(os.access(self.target / "tools/credential_exec.py", os.X_OK))
         with patch("builtins.print"):
             VENDOR.verify(self.target)
         (self.target / "tools/handoffctl.py").write_text("tampered\n")

@@ -189,8 +189,29 @@ Execution envelopes are offline by default. A version-2 envelope may explicitly 
 `git_metadata` and `network` capabilities, but only `git-publication` may use them. The network
 capability also requires the invocation flag `--authorize-external-side-effects`; the sandbox then
 mounts only the admitted worktree metadata (`.git`) read-only and shares the caller's network.
+Credential-helper publication runs from `/worktree/product`; other commands retain `/worktree` as
+their working directory, including legacy unqualified paths. In credential-helper publication,
+unqualified product scopes are mounted relative to that product working directory; explicitly
+qualified state and source scopes remain at their respective roots. Linked worktrees are rejected for Git
+publication because their shared Git directory contains other worktrees and cannot be mounted without
+widening access. Scoped linked-worktree publication is tracked by issue 1331.
+
+For a task not yet bound to a worktree, create an independent clone as a direct child of the configured
+`projects_root`, check out the intended task branch and exact reviewed commit, claim the task, then
+use `bind-worktree` with that clone directory name, branch, owner, and current task revision. Bind a
+matching execution envelope afterwards. Existing worktree bindings cannot be replaced by `bind-worktree`;
+do not edit task metadata or repoint its directory. Instead coordinate a new publication task bound to
+the independent clone, and preserve the original task and its evidence until normal closeout.
 Version-1 envelopes and all read, test, and source-write commands retain the isolated network-denied
 behavior. Missing, partial, or ambiguous capability declarations fail closed.
+
+For hosted publication that needs GitHub authentication, `handoffctl run` may preserve one inherited
+credential descriptor with `--credential-fd N`. The command must enter through
+`/worktree/state/tools/credential_exec.py`; that vendored helper feeds the descriptor directly to `gh auth login --with-token`
+inside the ephemeral sandbox and then execs the requested publication command. The descriptor number
+and command argv are recorded, but credential bytes never enter argv, environment, task records,
+evidence, or subprocess output. The option is rejected for every command class except authorized
+`git-publication`, and the helper fails closed on missing or unsuccessful login.
 
 Restore a verified checkpoint only from a clean descendant product checkout:
 
