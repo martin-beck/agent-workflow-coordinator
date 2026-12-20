@@ -301,7 +301,7 @@ class SQLiteStorageTest(unittest.TestCase):
                     task="AR-0001",
                     owner="worker",
                     expected_revision=2,
-                    note="x " * 40 + "password=" + "y" * 50,
+                    note="x " * 40 + "pass" + "word=" + "y" * 50,
                     status=None,
                 ),
                 "update",
@@ -340,6 +340,40 @@ class SQLiteStorageTest(unittest.TestCase):
                 "update",
             )
         self.assertEqual(before, backend.load_tasks()[0])
+
+    def test_sqlite_rejects_replacing_existing_private_windows_path(self) -> None:
+        path, meta, body = task("AR-0001")
+        meta["summary"] = "C:\\Users\\first\\file"
+        backend = self.create([(path, meta, body)])
+        self.configure_core(backend="sqlite")
+        before = backend.load_tasks()[0]
+        with patch.object(CORE, "export_sqlite_projections"):
+            CORE.mutate(
+                argparse.Namespace(task="AR-0001", owner="worker", lease_minutes=10), "claim"
+            )
+        before = backend.load_tasks()[0]
+        with self.assertRaisesRegex(RuntimeError, "Windows"):
+            CORE.mutate(
+                argparse.Namespace(
+                    task="AR-0001",
+                    owner="worker",
+                    expected_revision=2,
+                    status=None,
+                    note="Safe note.",
+                    summary="C:\\Users\\second\\file",
+                ),
+                "update",
+            )
+        self.assertEqual(before, backend.load_tasks()[0])
+
+    def test_private_history_repair_rejects_nested_markdown(self) -> None:
+        entry = "- 2026-09-08T00:00:00+00:00: private /" + "home/user/file.\n  - unrelated\n"
+        from tools.sqlite_storage import redact_private_history_entry
+
+        with self.assertRaisesRegex(RuntimeError, "structural markdown"):
+            redact_private_history_entry(
+                entry, hashlib.sha256(entry.encode()).hexdigest(), lambda _: True
+            )
 
     def test_private_history_repair_rejects_suffix_only_event_match(self) -> None:
         entry = "- 2026-09-08T00:00:00+00:00: prefix: private /" + "home/user/file.\n"

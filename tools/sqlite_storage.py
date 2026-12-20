@@ -71,6 +71,8 @@ def redact_private_history_entry(
     if len(found) != 1:
         raise RuntimeError("entry digest must identify exactly one history entry")
     entry = found[0].group()
+    if any(re.match(r"^  (?:[-*+]\s|\d+[.)]\s|#|>|```)", line) for line in entry.splitlines()[1:]):
+        raise RuntimeError("history entry contains ambiguous structural markdown")
     if not is_private(entry):
         raise RuntimeError("identified history entry has no privacy finding")
     replacement = f"- [private history redacted; sha256={digest}]\n"

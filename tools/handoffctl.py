@@ -32,7 +32,6 @@ import tempfile
 import textwrap
 import time
 import uuid
-from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -53,6 +52,7 @@ if __package__:
         execution_lifecycle,
         execution_receipt,
         mutation_admission,
+        private_history,
         resume_card,
         resume_card_runtime,
         retry_circuit,
@@ -114,9 +114,6 @@ if __package__:
         SQLiteBackend,
         bind_released_sqlite_backend,
         create_database,
-        private_history_candidates,
-        redact_private_history_entry,
-        validate_private_history_target,
     )
     from .status_renderer import (
         StatusRenderError,
@@ -164,6 +161,7 @@ else:
     import execution_receipt  # type: ignore[import-not-found,no-redef]
     import mutation_admission  # type: ignore[import-not-found,no-redef]
     import predicate_ledger_repair as plr  # type: ignore[import-not-found,no-redef]
+    import private_history  # type: ignore[import-not-found,no-redef]
     import resume_card  # type: ignore[import-not-found,no-redef]
     import resume_card_runtime  # type: ignore[import-not-found,no-redef]
     import retry_circuit  # type: ignore[import-not-found,no-redef]
@@ -220,9 +218,6 @@ else:
         SQLiteBackend,
         bind_released_sqlite_backend,
         create_database,
-        private_history_candidates,
-        redact_private_history_entry,
-        validate_private_history_target,
     )
     from status_renderer import (  # type: ignore[import-not-found,no-redef]
         StatusRenderError,
@@ -1367,54 +1362,7 @@ def privacy_errors() -> list[str]:
 
 
 def introduced_content_errors(before: dict[Path, str | None]) -> list[str]:
-    """Reject newly introduced privacy or size findings in mutation-owned files."""
-    errors: list[str] = []
-    for path, previous in before.items():
-        if not path.exists():
-            continue
-        relative = path.relative_to(ROOT)
-        current = path.read_text()
-        previous_text = previous or ""
-        previous_size = len(previous_text.encode()) if previous is not None else 0
-        if path.stat().st_size > 200000 and previous_size <= 200000:
-            errors.append(f"{relative}: state file exceeds 200 KiB")
-        if current == previous_text:
-            continue
-        for regex, label in PRIVATE:
-            if not privacy_pattern_applies(relative, label):
-                continue
-            old_matches = Counter(match.group(0) for match in regex.finditer(previous_text))
-            new_matches = Counter(match.group(0) for match in regex.finditer(current))
-            if new_matches - old_matches:
-                errors.append(f"{relative}: newly introduced {label}")
-    return errors
-
-
-def introduced_text_errors(relative: Path, previous: str, current: str) -> list[str]:
-    """Reject new private matches before an authoritative SQLite commit."""
-    errors = []
-    for regex, label in PRIVATE:
-        if privacy_pattern_applies(relative, label):
-            old = Counter(match.group(0) for match in regex.finditer(previous))
-            new = Counter(match.group(0) for match in regex.finditer(current))
-            if new - old:
-                errors.append(f"{relative}: newly introduced {label}")
-    if len(current.encode()) > 200000 >= len(previous.encode()):
-        errors.append(f"{relative}: state file exceeds 200 KiB")
-    return errors
-
-
-def privacy_metadata_text(value: object) -> str:
-    """Scan decoded metadata values without JSON escaping hiding private paths."""
-    if isinstance(value, str):
-        return value + "\n"
-    if isinstance(value, dict):
-        return "".join(
-            privacy_metadata_text(key) + privacy_metadata_text(item) for key, item in value.items()
-        )
-    if isinstance(value, (list, tuple)):
-        return "".join(privacy_metadata_text(item) for item in value)
-    return ""
+    return private_history.introduced_content_errors(globals(), before)
 
 
 def field_errors(path: Path, meta: Meta) -> list[str]:
@@ -3475,9 +3423,7 @@ def _mutate_fenced(
             note = apply_transition(args, kind, meta, all_tasks(), selected_policy)
         except IdempotentMutationError as replay:
             return str(replay)
-        note_privacy = private_text_errors(path.relative_to(ROOT), note)
-        if note_privacy:
-            raise RuntimeError("transition validation failed:\n" + "\n".join(note_privacy))
+        private_history.note_errors(globals(), path.relative_to(ROOT), "", "", note)
         meta["task_revision"] += 1
         meta["updated_at"] = now()
         session_record = git_session_record(args, kind, meta, before)
@@ -3535,7 +3481,7 @@ def _transition_note(body: str, note: str, at: str) -> str:
     )
 
 
-def mutate_sqlite(  # noqa: C901
+def mutate_sqlite(
     args: argparse.Namespace, kind: str, policy: EvidencePolicy | None = None
 ) -> str | None:
     """Linearize a lifecycle mutation at SQLite's committed CAS update."""
@@ -3552,18 +3498,13 @@ def mutate_sqlite(  # noqa: C901
 
     def transition(meta: Meta, tasks: list[Task]) -> tuple[str, str]:
         require_policy_unchanged(ROOT, selected_policy)
-        prior_meta = privacy_metadata_text(meta)
+        prior_meta = dict(meta)
         prior_body = next(item[2] for item in tasks if item[1]["id"] == args.task)
         note = apply_transition(args, kind, meta, tasks, selected_policy)
         validated = al.next_revision_projection(meta)
-        candidate_body = _transition_note(prior_body, note, at)
-        relative = selected[0].relative_to(ROOT)
-        previous_text = prior_meta + prior_body
-        candidate_text = privacy_metadata_text(validated) + candidate_body
-        privacy = introduced_text_errors(relative, previous_text, candidate_text)
-        privacy.extend(private_text_errors(relative, note))
-        if privacy:
-            raise RuntimeError("transition validation failed:\n" + "\n".join(privacy))
+        candidate_body = private_history.sqlite_candidate(
+            globals(), selected[0].relative_to(ROOT), prior_meta, validated, prior_body, note, at
+        )
         candidate = [
             (path, validated if item["id"] == args.task else item, text)
             for path, item, text in tasks
@@ -3620,60 +3561,7 @@ def mutate_sqlite(  # noqa: C901
 
 
 def repair_private_history(args: argparse.Namespace) -> None:
-    """Replace exactly one identified private history entry on an inactive task."""
-    if not re.fullmatch(r"[0-9a-f]{64}", args.entry_sha256):
-        raise RuntimeError("entry digest must be a lowercase SHA-256 digest")
-    with task_execution_locked(args.task, exclusive=True, phase="private_history_repair"):
-        if backend_selection()["backend"] == "sqlite":
-            backend = mutating_sqlite_backend()
-            policy = policy_snapshot(None)
-            backend.repair_private_history(
-                args.task,
-                args.expected_revision,
-                args.entry_sha256,
-                now(),
-                lambda path, text: bool(private_text_errors(path.relative_to(ROOT), text)),
-            )
-            try:
-                export_sqlite_projections(policy)
-            except Exception as error:
-                raise StorageCommittedError(
-                    f"SQLITE_COMMITTED_EXPORT_FAILED: task={args.task}; "
-                    f"revision={args.expected_revision + 1}; {error}"
-                ) from error
-            return
-        with locked(phase="private_history_repair"):
-            if backend_selection()["backend"] != "git":
-                raise RuntimeError("BACKEND_CHANGED: retry using the selected backend")
-            sync_replica_before_write()
-            path, meta, body = locate(args.task)
-            validate_private_history_target(meta, args.expected_revision)
-            replacement, _original = redact_private_history_entry(
-                body,
-                args.entry_sha256,
-                lambda text: bool(private_text_errors(path.relative_to(ROOT), text)),
-            )
-            before: dict[Path, str | None] = {path: path.read_text()}
-            before.update({p: p.read_text() if p.exists() else None for p in generated_paths()})
-            meta["task_revision"] += 1
-            meta["updated_at"] = now()
-            replacement = _transition_note(
-                replacement,
-                f"Private history entry redacted; sha256={args.entry_sha256}.",
-                str(meta["updated_at"]),
-            )
-            persist_git_mutation(
-                args,
-                "repair-private-history",
-                None,
-                path,
-                meta,
-                replacement,
-                before,
-                policy_snapshot(None),
-                None,
-                None,
-            )
+    private_history.repair(globals(), args)
 
 
 def cmd_render_status(*, check: bool) -> None:
@@ -4877,23 +4765,7 @@ def dispatch_bound_standard_command(args: argparse.Namespace) -> int:
     result = dispatch_returning_command(args)
     if result is not None:
         return result
-    if args.cmd == "repair-private-history":
-        repair_private_history(args)
-        return 0
-    if args.cmd == "inspect-private-history":
-        path, meta, body = locate(args.task)
-        print(
-            json.dumps(
-                {
-                    "task": args.task,
-                    "revision": meta["task_revision"],
-                    "entries": private_history_candidates(
-                        body, lambda value: bool(private_text_errors(path.relative_to(ROOT), value))
-                    ),
-                },
-                sort_keys=True,
-            )
-        )
+    if private_history.dispatch(globals(), args):
         return 0
     if args.cmd in {"repair-legacy-binding", "repair-predicate-ledger"}:
         dispatch_lifecycle_mutation(args)
@@ -5108,12 +4980,7 @@ def main() -> int:
     item.add_argument("--worktree-key", required=True)
     item.add_argument("--note", required=True)
     plr.add_parser(commands)
-    item = commands.add_parser("repair-private-history")
-    item.add_argument("task")
-    item.add_argument("--expected-revision", type=int, required=True)
-    item.add_argument("--entry-sha256", required=True)
-    item = commands.add_parser("inspect-private-history")
-    item.add_argument("task")
+    private_history.add_parsers(commands)
     item = commands.add_parser("bind-envelope")
     item.add_argument("task")
     item.add_argument("--owner", required=True)

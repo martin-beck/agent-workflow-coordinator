@@ -50,7 +50,7 @@ class HandoffRecoveryTest(unittest.TestCase):
             owner="worker",
             expected_revision=1,
             status=None,
-            note="x " * 40 + "password=" + "y" * 50,
+            note="x " * 40 + "pass" + "word=" + "y" * 50,
         )
         with self.assertRaisesRegex(RuntimeError, "credential"):
             BASE.CORE.mutate(args, "update")
