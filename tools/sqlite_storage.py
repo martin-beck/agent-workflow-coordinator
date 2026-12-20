@@ -38,6 +38,8 @@ _COMMENT_ID = re.compile(r"[1-9][0-9]{0,18}$")
 _BARE_SHA256 = re.compile(r"[0-9a-f]{64}$")
 _EXECUTION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _TASK_ID = re.compile(r"AR-[0-9]{4}$")
+_HISTORY_START = re.compile(r"- [0-9]{4}-[0-9]{2}-[0-9]{2}T[^\n]*\n")
+_REDACTED_HISTORY = re.compile(r"- \[private history redacted; sha256=[0-9a-f]{64}\]\n")
 _EXECUTION_RESULT_CLASSIFICATIONS = frozenset({"EXIT", "SUBPROCESS_TIMEOUT"})
 
 
@@ -58,49 +60,113 @@ def validate_private_history_target(meta: Meta, revision: int) -> None:
         raise RuntimeError("private history repair requires an unowned task without execution")
 
 
+def history_entries(body: str) -> list[tuple[int, int, str]]:
+    """Find the unambiguous trailing history; legacy task bodies have no history marker."""
+    lines = body.splitlines(keepends=True)
+    starts: list[int] = []
+    offset = 0
+    for line in lines:
+        starts.append(offset)
+        offset += len(line)
+    entries: list[tuple[int, int, str]] = []
+    separated = True
+    index = len(lines) - 1
+    while index >= 0:
+        line = lines[index]
+        if not line.strip():
+            separated = True
+            index -= 1
+            continue
+        end_index = index + 1
+        if line.startswith("\t") or (line.startswith(" ") and not line.startswith("  ")):
+            raise RuntimeError("ambiguous history continuation; cannot identify complete entry")
+        while index >= 0 and lines[index].startswith("  "):
+            index -= 1
+        if index < 0 or not (
+            _HISTORY_START.fullmatch(lines[index]) or _REDACTED_HISTORY.fullmatch(lines[index])
+        ):
+            if end_index != index + 1:
+                raise RuntimeError("ambiguous history continuation; cannot identify complete entry")
+            break
+        if not separated:
+            raise RuntimeError("ambiguous history entries without a blank separator")
+        start = starts[index]
+        end = starts[end_index] if end_index < len(lines) else len(body)
+        entry = body[start:end]
+        if any(
+            re.match(r"^ {2,}(?:[-*+]\s|\d+[.)]\s|#|>|```|~~~|\|)", continuation)
+            or continuation.startswith("    ")
+            for continuation in entry.splitlines()[1:]
+        ):
+            raise RuntimeError("history entry contains ambiguous structural markdown")
+        entries.append((start, end, entry))
+        separated = False
+        index -= 1
+    return list(reversed(entries))
+
+
 def redact_private_history_entry(
     body: str, digest: str, is_private: Callable[[str], bool]
 ) -> tuple[str, str]:
     """Redact one complete timestamped history entry, without printing its contents."""
-    entry_pattern = re.compile(r"(?m)^- [0-9]{4}-[0-9]{2}-[0-9]{2}T[^\n]*\n(?:  [^\n]*\n)*")
     found = [
-        m
-        for m in entry_pattern.finditer(body)
-        if hashlib.sha256(m.group().encode()).hexdigest() == digest
+        entry
+        for entry in history_entries(body)
+        if hashlib.sha256(entry[2].encode()).hexdigest() == digest
     ]
     if len(found) != 1:
         raise RuntimeError("entry digest must identify exactly one history entry")
-    entry = found[0].group()
-    if any(
-        re.match(r"^ {2,}(?:[-*+]\s|\d+[.)]\s|#|>|```|~~~|\|)", line) or line.startswith("    ")
-        for line in entry.splitlines()[1:]
-    ):
-        raise RuntimeError("history entry contains ambiguous structural markdown")
+    start, end, entry = found[0]
     if not is_private(entry):
         raise RuntimeError("identified history entry has no privacy finding")
     replacement = f"- [private history redacted; sha256={digest}]\n"
-    return body[: found[0].start()] + replacement + body[found[0].end() :], entry
+    return body[:start] + replacement + body[end:], entry
 
 
 def private_history_candidates(body: str, is_private: Callable[[str], bool]) -> list[str]:
     """Return only digests, never the contents, of bounded private history entries."""
-    pattern = re.compile(r"(?m)^- [0-9]{4}-[0-9]{2}-[0-9]{2}T[^\n]*\n(?:  [^\n]*\n)*")
     result: list[str] = []
-    for match in pattern.finditer(body):
-        if is_private(match.group()):
+    for _, _, entry in history_entries(body):
+        if is_private(entry):
             if len(result) == 1024:
                 raise RuntimeError("too many private history entries to inspect")
-            result.append(hashlib.sha256(match.group().encode()).hexdigest())
+            result.append(hashlib.sha256(entry.encode()).hexdigest())
     return result
+
+
+def private_history_offsets(body: str, is_private: Callable[[str], bool]) -> list[dict[str, Any]]:
+    """Return offsets and digests for a human-reviewed legacy history boundary."""
+    result: list[dict[str, Any]] = []
+    for start, _, entry in history_entries(body):
+        if len(result) == 2048:
+            raise RuntimeError("too many history entries to inspect")
+        result.append(
+            {
+                "offset": start,
+                "sha256": hashlib.sha256(entry.encode()).hexdigest(),
+                "private": is_private(entry),
+            }
+        )
+    return result
+
+
+def validate_history_boundary(body: str, digest: str, history_start: int) -> None:
+    entries = history_entries(body)
+    if not any(start == history_start for start, _, _ in entries):
+        raise RuntimeError("history boundary must identify a trailing entry start")
+    if not any(
+        start >= history_start and hashlib.sha256(entry.encode()).hexdigest() == digest
+        for start, _, entry in entries
+    ):
+        raise RuntimeError("entry digest is outside the confirmed history boundary")
 
 
 def matching_history_notes(body: str, note: str) -> int:
     """Count timestamped entries whose complete normalized note matches."""
     normalized_note = " ".join(note.split())
-    pattern = re.compile(r"(?m)^- [0-9]{4}-[0-9]{2}-[0-9]{2}T[^\n]*\n(?:  [^\n]*\n)*")
     return sum(
-        " ".join(match.group().split()).split(": ", 1)[-1] == normalized_note
-        for match in pattern.finditer(body)
+        " ".join(entry.split()).split(": ", 1)[-1] == normalized_note
+        for _, _, entry in history_entries(body)
     )
 
 
@@ -909,6 +975,7 @@ class SQLiteBackend:
         digest: str,
         at: str,
         is_private: Callable[[Path, str], bool],
+        history_start: int,
     ) -> None:
         """Repair the task and matching event note under one authoritative transaction."""
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -925,6 +992,7 @@ class SQLiteBackend:
                 raise RuntimeError(f"unknown task {task_id}")
             path, meta, body = selected
             validate_private_history_target(meta, expected_revision)
+            validate_history_boundary(body, digest, history_start)
             replacement, entry = redact_private_history_entry(
                 body, digest, lambda value: is_private(path, value)
             )

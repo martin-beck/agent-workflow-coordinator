@@ -34,7 +34,9 @@ class HandoffRecoveryTest(unittest.TestCase):
         BASE.CORE.write_task(path, meta, body + "\n" + entry)
         self.refresh_views()
         digest = hashlib.sha256(entry.encode()).hexdigest()
-        args = BASE.argparse.Namespace(task="AR-0001", expected_revision=1, entry_sha256=digest)
+        args = BASE.argparse.Namespace(
+            task="AR-0001", expected_revision=1, entry_sha256=digest, history_start=len(body) + 1
+        )
         with patch.object(BASE.CORE, "commit", return_value=True):
             BASE.CORE.repair_private_history(args)
         updated, repaired = BASE.CORE.read_task(path)
@@ -86,9 +88,17 @@ class HandoffRecoveryTest(unittest.TestCase):
             )
         digest = hashlib.sha256(entry.encode()).hexdigest()
         self.assertEqual([digest], json.loads(output.getvalue())["entries"])
+        self.assertEqual(
+            [{"offset": len(body) + 1, "sha256": digest, "private": True}],
+            json.loads(output.getvalue())["candidate_offsets"],
+        )
         self.assertNotIn("user/file", output.getvalue())
         args = BASE.argparse.Namespace(
-            cmd="repair-private-history", task="AR-0001", expected_revision=1, entry_sha256="bad"
+            cmd="repair-private-history",
+            task="AR-0001",
+            expected_revision=1,
+            entry_sha256="bad",
+            history_start=len(body) + 1,
         )
         with self.assertRaisesRegex(RuntimeError, "lowercase"):
             BASE.CORE.private_history.dispatch(vars(BASE.CORE), args)
@@ -135,6 +145,7 @@ class HandoffRecoveryTest(unittest.TestCase):
             task="AR-0001",
             expected_revision=1,
             entry_sha256=hashlib.sha256(entry.encode()).hexdigest(),
+            history_start=len(body) + 1,
         )
         with (
             patch.object(BASE.CORE, "commit", side_effect=RuntimeError("injected")),

@@ -14,7 +14,9 @@ from typing import Any
 
 from tools.sqlite_storage import (
     private_history_candidates,
+    private_history_offsets,
     redact_private_history_entry,
+    validate_history_boundary,
     validate_private_history_target,
 )
 
@@ -112,6 +114,12 @@ def inspect(core: Any, args: argparse.Namespace) -> None:
                         core.private_text_errors(path.relative_to(core.ROOT), value)
                     ),
                 ),
+                "candidate_offsets": private_history_offsets(
+                    body,
+                    lambda value: bool(
+                        core.private_text_errors(path.relative_to(core.ROOT), value)
+                    ),
+                ),
             },
             sort_keys=True,
         )
@@ -123,6 +131,7 @@ def add_parsers(commands: Any) -> None:
     item.add_argument("task")
     item.add_argument("--expected-revision", type=int, required=True)
     item.add_argument("--entry-sha256", required=True)
+    item.add_argument("--history-start", type=int, required=True)
     commands.add_parser("inspect-private-history").add_argument("task")
 
 
@@ -152,6 +161,7 @@ def repair(core: Any, args: argparse.Namespace) -> None:
                 lambda path, text: bool(
                     core.private_text_errors(path.relative_to(core.ROOT), text)
                 ),
+                args.history_start,
             )
             try:
                 core.export_sqlite_projections(policy)
@@ -167,6 +177,7 @@ def repair(core: Any, args: argparse.Namespace) -> None:
             core.sync_replica_before_write()
             path, meta, body = core.locate(args.task)
             validate_private_history_target(meta, args.expected_revision)
+            validate_history_boundary(body, args.entry_sha256, args.history_start)
             replacement, _original = redact_private_history_entry(
                 body,
                 args.entry_sha256,

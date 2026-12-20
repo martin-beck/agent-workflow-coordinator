@@ -234,12 +234,12 @@ class SQLiteStorageTest(unittest.TestCase):
             return "/" + "home/" in value
 
         with self.assertRaisesRegex(RuntimeError, "stale"):
-            backend.repair_private_history("AR-0001", 2, digest, "2026-09-09", check)
+            backend.repair_private_history("AR-0001", 2, digest, "2026-09-09", check, 8)
         with self.assertRaisesRegex(RuntimeError, "lowercase"):
-            backend.repair_private_history("AR-0001", 1, "bad", "2026-09-09", check)
-        with self.assertRaisesRegex(RuntimeError, "exactly one"):
-            backend.repair_private_history("AR-0001", 1, "0" * 64, "2026-09-09", check)
-        backend.repair_private_history("AR-0001", 1, digest, "2026-09-09", check)
+            backend.repair_private_history("AR-0001", 1, "bad", "2026-09-09", check, 8)
+        with self.assertRaisesRegex(RuntimeError, "outside"):
+            backend.repair_private_history("AR-0001", 1, "0" * 64, "2026-09-09", check, 8)
+        backend.repair_private_history("AR-0001", 1, digest, "2026-09-09", check, 8)
         _, meta, body = backend.load_tasks()[0]
         self.assertEqual(2, meta["task_revision"])
         self.assertIn(digest, body)
@@ -267,7 +267,65 @@ class SQLiteStorageTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "inactive"):
             validate_private_history_target(meta, 1)
         with self.assertRaisesRegex(RuntimeError, "too many"):
-            private_history_candidates(entry * 1025, lambda _: True)
+            private_history_candidates((entry + "\n") * 1025, lambda _: True)
+
+    def test_private_history_rejects_split_entry_before_inspection_and_repair(self) -> None:
+        from tools.sqlite_storage import private_history_candidates, redact_private_history_entry
+
+        entry = "- 2026-09-08T00:00:00+00:00: private /" + "home/user/file.\n"
+        digest = hashlib.sha256(entry.encode()).hexdigest()
+        for continuation in ("  ", " ", "\t"):
+            body = "# Task\n\n" + entry + "\n" + continuation + "private continuation\n"
+            for operation in (
+                lambda: private_history_candidates(body, lambda _: True),
+                lambda: redact_private_history_entry(body, digest, lambda _: True),
+            ):
+                with (
+                    self.subTest(continuation=continuation),
+                    self.assertRaisesRegex(RuntimeError, "ambiguous history continuation"),
+                ):
+                    operation()
+
+    def test_private_history_never_redacts_timestamped_description(self) -> None:
+        from tools.sqlite_storage import private_history_candidates, redact_private_history_entry
+
+        description = "- 2026-09-08T00:00:00+00:00: private /" + "home/user/file.\n"
+        history = "- 2026-09-09T00:00:00+00:00: actual history.\n"
+        body = "# Task\n\n" + description + "\nDescription ends here.\n\n" + history
+        self.assertEqual([], private_history_candidates(body, lambda value: "home/" in value))
+        with self.assertRaisesRegex(RuntimeError, "exactly one"):
+            redact_private_history_entry(
+                body, hashlib.sha256(description.encode()).hexdigest(), lambda _: True
+            )
+
+    def test_private_history_rejects_description_bullet_adjacent_to_history(self) -> None:
+        from tools.sqlite_storage import private_history_candidates
+
+        body = (
+            "# Task\n\n- 2026-09-08T00:00:00+00:00: description.\n"
+            "- 2026-09-09T00:00:00+00:00: actual history.\n"
+        )
+        with self.assertRaisesRegex(RuntimeError, "blank separator"):
+            private_history_candidates(body, lambda _: True)
+
+    def test_sqlite_history_boundary_excludes_timestamped_description(self) -> None:
+        description = "- 2026-09-08T00:00:00+00:00: private /" + "home/user/file.\n"
+        history = "- 2026-09-09T00:00:00+00:00: actual history.\n"
+        body = "# Task\n\n" + description + "\n" + history
+        path, meta, _ = task("AR-0001")
+        backend = self.create([(path, meta, body)])
+        digest = hashlib.sha256(description.encode()).hexdigest()
+        for boundary, message in ((len(body) - len(history), "outside"), (1, "boundary")):
+            with self.subTest(boundary=boundary), self.assertRaisesRegex(RuntimeError, message):
+                backend.repair_private_history(
+                    "AR-0001",
+                    1,
+                    digest,
+                    "2026-09-10",
+                    lambda _, value: "home/" in value,
+                    boundary,
+                )
+            self.assertEqual(body, backend.load_tasks()[0][2])
 
     def test_sqlite_rejects_new_private_note_before_commit(self) -> None:
         backend = self.create()
@@ -414,6 +472,7 @@ class SQLiteStorageTest(unittest.TestCase):
                 hashlib.sha256(entry.encode()).hexdigest(),
                 "2026-09-09",
                 lambda _path, value: "home/" in value,
+                0,
             )
         self.assertEqual(entry, backend.load_tasks()[0][2])
 
@@ -433,6 +492,7 @@ class SQLiteStorageTest(unittest.TestCase):
                 hashlib.sha256(entry.encode()).hexdigest(),
                 "2026-09-09",
                 lambda _path, value: "home/" in value,
+                0,
             )
         self.assertEqual(entry, backend.load_tasks()[0][2])
 
@@ -445,7 +505,9 @@ class SQLiteStorageTest(unittest.TestCase):
         CORE.write_task(self.tasks / path.name, meta, "# Test\n\n" + entry)
         self.assertTrue(CORE.privacy_errors())
         CORE.repair_private_history(
-            argparse.Namespace(task="AR-0001", expected_revision=1, entry_sha256=digest)
+            argparse.Namespace(
+                task="AR-0001", expected_revision=1, entry_sha256=digest, history_start=8
+            )
         )
         self.assertEqual([], CORE.privacy_errors())
         self.assertEqual(2, backend.load_tasks()[0][1]["task_revision"])
@@ -459,6 +521,7 @@ class SQLiteStorageTest(unittest.TestCase):
             task="AR-0001",
             expected_revision=1,
             entry_sha256=hashlib.sha256(entry.encode()).hexdigest(),
+            history_start=0,
         )
         with (
             patch.object(CORE, "export_sqlite_projections", side_effect=OSError("injected")),
@@ -484,7 +547,7 @@ class SQLiteStorageTest(unittest.TestCase):
             )
         with self.assertRaises(RuntimeError):
             backend.repair_private_history(
-                "AR-0001", 1, digest, "2026-09-09", lambda _path, value: "home/" in value
+                "AR-0001", 1, digest, "2026-09-09", lambda _path, value: "home/" in value, 0
             )
         self.assertEqual(entry, backend.load_tasks()[0][2])
         with sqlite3.connect(self.database) as connection:
@@ -507,6 +570,7 @@ class SQLiteStorageTest(unittest.TestCase):
                 hashlib.sha256(first.encode()).hexdigest(),
                 "2026-09-10",
                 lambda _path, value: "home/" in value,
+                0,
             )
         self.assertEqual(first + "\n" + second, backend.load_tasks()[0][2])
 
@@ -527,6 +591,7 @@ class SQLiteStorageTest(unittest.TestCase):
                 hashlib.sha256(entry.encode()).hexdigest(),
                 "2026-09-09",
                 lambda _path, value: "home/" in value,
+                0,
             )
         self.assertEqual(entry, backend.load_tasks()[0][2])
 
@@ -541,7 +606,7 @@ class SQLiteStorageTest(unittest.TestCase):
         def attempt() -> str:
             try:
                 backend.repair_private_history(
-                    "AR-0001", 1, digest, "2026-09-09", lambda _path, value: "home/" in value
+                    "AR-0001", 1, digest, "2026-09-09", lambda _path, value: "home/" in value, 0
                 )
             except RuntimeError as error:
                 return str(error)
