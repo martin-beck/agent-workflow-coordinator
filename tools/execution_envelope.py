@@ -274,6 +274,23 @@ def require_fresh_envelope(meta: dict[str, Any]) -> None:
         raise RuntimeError("execution requires a newly bound execution envelope")
 
 
+def require_compatible_rollback(meta: dict[str, Any], state: dict[str, Any]) -> None:
+    """Keep a recovered envelope compatible with the restored task specification."""
+    if (
+        "execution_envelope_rebind_required" not in meta
+        and "execution_envelope_retired" not in meta
+    ):
+        return
+    if not valid_binding(meta) or not meta.get("execution_envelope_rebind_required"):
+        raise RuntimeError("rollback requires coherent retired envelope authority")
+    old = meta["execution_envelope_retired"]["execution_envelope"]
+    if old.get("task") != meta.get("id") or any(
+        state.get(field, meta.get(field)) != old.get(field)
+        for field in ("spec_ref", "spec_revision")
+    ):
+        raise RuntimeError("rollback task specification conflicts with retired envelope authority")
+
+
 def check_recovered_successor(meta: dict[str, Any], args: Any, new: dict[str, Any]) -> None:
     retired = meta.get("execution_envelope_retired")
     if meta.get("execution_envelope_rebind_required"):

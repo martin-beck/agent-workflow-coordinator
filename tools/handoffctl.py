@@ -3042,6 +3042,7 @@ def apply_rollback(args: argparse.Namespace, meta: Meta) -> str:
     state = checkpoint["state"]
     if not isinstance(state, dict) or state.get("id") != meta.get("id"):
         raise RuntimeError("rollback checkpoint task does not match target task")
+    execution_envelope.require_compatible_rollback(meta, state)
     if "short_title" in state:
         meta["short_title"] = state["short_title"]
     else:
@@ -3943,6 +3944,8 @@ def _rollback_target(args: argparse.Namespace) -> tuple[Meta, Path, str, Meta | 
             and not reconcile_requested
         ):
             raise RuntimeError("checkpoint rollback requires explicit ambiguous recovery")
+        _, target, _ = locate(str(checkpoint["task"]))
+        execution_envelope.require_compatible_rollback(target, checkpoint["state"])
         _, product = configured_product_checkout(project_binding())
         current_commit = _product_commit_for_checkpoint(product, str(checkpoint["source_commit"]))
     return checkpoint, product, current_commit, previous

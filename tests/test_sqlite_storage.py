@@ -295,6 +295,28 @@ class SQLiteStorageTest(unittest.TestCase):
         CORE.export_sqlite_projections()
         self.assertEqual(projection, (self.tasks / "AR-0001-test.md").read_bytes())
 
+    def test_sqlite_rollback_cannot_change_retired_envelope_specification(self) -> None:
+        self.configure_core(backend="sqlite")
+        item = task("AR-0001", branch="feature/old", worktree_key="old-worker")
+        item[1].update(bound_envelope())
+        backend = self.create([item])
+        CORE.export_sqlite_projections()
+        CORE.mutate(binding_recovery_args(), "recover-worktree-binding")
+        before = backend.load_tasks()[0]
+        checkpoint = {
+            "state": {"id": "AR-0001", "status": "open", "spec_revision": 2},
+            "name": "AR-0001-r0001",
+            "source_commit": "a" * 40,
+        }
+        with self.assertRaisesRegex(RuntimeError, "specification conflicts"):
+            CORE.mutate(
+                argparse.Namespace(
+                    task="AR-0001", expected_revision=2, rollback_checkpoint=checkpoint
+                ),
+                "rollback",
+            )
+        self.assertEqual(before, backend.load_tasks()[0])
+
     def test_binding_recovery_sqlite_race(self) -> None:
         self.configure_core(backend="sqlite")
         backend = self.create([task("AR-0001", branch="feature/old", worktree_key="old-worker")])

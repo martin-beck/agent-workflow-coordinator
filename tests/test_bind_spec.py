@@ -202,6 +202,46 @@ class BindSpecTests(unittest.TestCase):
             core.mutate(args, "recover-worktree-binding")
         self.assertEqual(before, path.read_bytes())
 
+    def test_git_rollback_cannot_change_retired_envelope_specification(self) -> None:
+        self.make_task()
+        path, meta, body = core.locate("AR-0001")
+        meta.update(
+            status="open",
+            owner="",
+            claim_expires="",
+            branch="old",
+            worktree_key="old",
+            **bound_envelope(),
+        )
+        core.write_task(path, meta, body)
+        with patch.object(core, "commit", return_value=True):
+            core.mutate(
+                argparse.Namespace(
+                    task="AR-0001",
+                    expected_revision=1,
+                    old_branch="old",
+                    old_worktree_key="old",
+                    branch="",
+                    worktree_key="",
+                    note="inactive",
+                ),
+                "recover-worktree-binding",
+            )
+        before = path.read_bytes()
+        checkpoint = {
+            "state": {"id": "AR-0001", "status": "open", "spec_ref": "other.json"},
+            "name": "AR-0001-r0001",
+            "source_commit": "a" * 40,
+        }
+        with self.assertRaisesRegex(RuntimeError, "specification conflicts"):
+            core.mutate(
+                argparse.Namespace(
+                    task="AR-0001", expected_revision=2, rollback_checkpoint=checkpoint
+                ),
+                "rollback",
+            )
+        self.assertEqual(before, path.read_bytes())
+
     def write_policy_and_spec(self) -> None:
         (self.root / "task-spec-policy.json").write_text(
             json.dumps(

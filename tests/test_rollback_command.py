@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from test_legacy_binding_repair import bound_envelope
+
 from tools import handoffctl as core
 from tools.checkpoint_records import append_checkpoint, build_checkpoint, load_checkpoints
 from tools.rollback_records import append_record, build_record, latest_for_checkpoint
@@ -200,6 +202,75 @@ class RollbackCommandTests(unittest.TestCase):
         wrong = {**task(), "id": "AR-0002"}
         with self.assertRaisesRegex(RuntimeError, "does not match"):
             core.apply_rollback(args, wrong)
+
+    def test_incompatible_retired_envelope_is_rejected_before_product_effects(self) -> None:
+        value = {**task(), "branch": "old", "worktree_key": "old", **bound_envelope()}
+        recovery = argparse.Namespace(
+            task="AR-0001",
+            expected_revision=3,
+            old_branch="old",
+            old_worktree_key="old",
+            branch="",
+            worktree_key="",
+            note="inactive",
+        )
+        core.apply_recover_worktree_binding(recovery, value, [])
+        before = dict(value)
+        with (
+            self._entered("c" * 40),
+            patch.object(core, "locate", return_value=(Path("task"), value, "body")),
+            self.assertRaisesRegex(RuntimeError, "specification conflicts"),
+        ):
+            core.cmd_rollback(self.args())
+        self.assertEqual(before, value)
+        self.assertIsNone(latest_for_checkpoint(self.root, self.checkpoint))
+
+    def test_retired_envelope_allows_only_compatible_rollback(self) -> None:
+        value = {**task(), "branch": "old", "worktree_key": "old", **bound_envelope()}
+        recovery = argparse.Namespace(
+            task="AR-0001",
+            expected_revision=3,
+            old_branch="old",
+            old_worktree_key="old",
+            branch="",
+            worktree_key="",
+            note="inactive",
+        )
+        core.apply_recover_worktree_binding(recovery, value, [])
+        for state in (
+            {"id": "AR-0001", "status": "open", "spec_ref": "spec.json", "spec_revision": 1},
+            {"id": "AR-0001", "status": "open"},
+        ):
+            target = {**value, "spec_ref": "spec.json", "spec_revision": 1}
+            args = argparse.Namespace(
+                rollback_checkpoint={"state": state, "name": "fixture", "source_commit": "a" * 40}
+            )
+            core.apply_rollback(args, target)
+            self.assertTrue(target["execution_envelope_rebind_required"])
+        invalid_states: list[dict[str, object]] = [
+            {"id": "AR-0001", "spec_ref": "other.json"},
+            {"id": "AR-0001", "spec_revision": 2},
+            {"id": "AR-0001", "spec_ref": None},
+        ]
+        for invalid_state in invalid_states:
+            target = {**value, "spec_ref": "spec.json", "spec_revision": 1}
+            before = dict(target)
+            args = argparse.Namespace(rollback_checkpoint={"state": invalid_state})
+            with self.assertRaisesRegex(RuntimeError, "specification conflicts"):
+                core.apply_rollback(args, target)
+            self.assertEqual(before, target)
+
+    def test_retired_envelope_rejects_malformed_authority(self) -> None:
+        value = {
+            **task(),
+            "execution_envelope_rebind_required": True,
+            "execution_envelope_retired": {},
+        }
+        before = dict(value)
+        args = argparse.Namespace(rollback_checkpoint={"state": {"id": "AR-0001"}})
+        with self.assertRaisesRegex(RuntimeError, "coherent retired envelope"):
+            core.apply_rollback(args, value)
+        self.assertEqual(before, value)
 
     def test_product_revert_noop_and_journal_commit_failure(self) -> None:
         self.assertEqual("a" * 40, core._revert_product(self.product, "a" * 40, "a" * 40))

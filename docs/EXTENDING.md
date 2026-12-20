@@ -138,4 +138,6 @@ and new identities and reason in the task history. If an execution envelope was
 bound, recovery atomically retires it, records its reference, revisions and digest,
 and blocks execution until a later owner binds a distinct successor envelope
 whose permissions do not widen the retired authority. This does not
-bypass execution-envelope or project binding checks.
+bypass execution-envelope or project binding checks. A checkpoint rollback that
+would change the retired envelope task specification is rejected before the
+product revert and again during the state transition.
