@@ -274,8 +274,47 @@ def require_fresh_envelope(meta: dict[str, Any]) -> None:
         raise RuntimeError("execution requires a newly bound execution envelope")
 
 
+def check_recovered_successor(meta: dict[str, Any], args: Any, new: dict[str, Any]) -> None:
+    retired = meta.get("execution_envelope_retired")
+    if meta.get("execution_envelope_rebind_required"):
+        if not isinstance(retired, dict) or not valid_retired(retired):
+            raise RuntimeError("recovered envelope authority is invalid")
+        old = retired["execution_envelope"]
+        if old.get("task") != args.task or old.get("spec_ref") != meta.get("spec_ref"):
+            raise RuntimeError("recovered envelope task or spec does not match")
+        if old.get("spec_revision") != meta.get("spec_revision"):
+            raise RuntimeError("recovered envelope spec revision does not match")
+        if args.envelope_ref == retired["execution_envelope_ref"]:
+            raise RuntimeError("recovered envelope requires a distinct successor")
+        if new["envelope_id"] == old["envelope_id"]:
+            raise RuntimeError("recovered envelope requires a distinct successor")
+        if args.envelope_revision != retired["execution_envelope_revision"] + 1:
+            raise RuntimeError("recovered envelope successor revision is invalid")
+        require_narrower(old, new)
+
+
 def bound_envelope(meta: dict[str, Any]) -> None:
     meta.pop("execution_envelope_rebind_required", None)
+    meta.pop("execution_envelope_retired", None)
+
+
+def valid_retired(value: object) -> bool:
+    fields = {
+        "execution_envelope_ref",
+        "execution_envelope_revision",
+        "execution_envelope_task_revision",
+        "execution_envelope_digest",
+        "execution_envelope",
+    }
+    if not isinstance(value, dict) or set(value) != fields or not valid_binding(value):
+        return False
+    old = value["execution_envelope"]
+    return (
+        not errors(old)
+        and canonical_digest(old) == value["execution_envelope_digest"]
+        and old["envelope_revision"] == value["execution_envelope_revision"]
+        and old["task_revision"] == value["execution_envelope_task_revision"]
+    )
 
 
 def valid_binding(meta: dict[str, Any]) -> bool:
@@ -288,9 +327,13 @@ def valid_binding(meta: dict[str, Any]) -> bool:
         meta.get("execution_envelope"),
     )
     if "execution_envelope_rebind_required" in meta:
-        return meta["execution_envelope_rebind_required"] is True and not any(
-            value is not None for value in envelope
+        return (
+            meta["execution_envelope_rebind_required"] is True
+            and not any(value is not None for value in envelope)
+            and valid_retired(meta.get("execution_envelope_retired"))
         )
+    if "execution_envelope_retired" in meta:
+        return False
     return not any(value is not None for value in envelope) or (
         isinstance(envelope[0], str)
         and REF.fullmatch(envelope[0]) is not None
@@ -338,24 +381,7 @@ def replace_bound(meta: dict[str, Any], args: Any, root: Path, replaced_at: str)
         raise RuntimeError("replace-envelope requires a distinct successor envelope")
     if args.envelope_revision != old_rev + 1 or actual_digest == old_digest:
         raise RuntimeError("replace-envelope successor revision or bytes are invalid")
-    for access in ("read", "write"):
-        if not set(envelope["path_scope"][access]).issubset(set(old["path_scope"][access])):
-            raise RuntimeError("replace-envelope cannot widen path scope")
-    for name, rule in envelope["command_classes"].items():
-        prior = old["command_classes"].get(name, {"allowed": False})
-        if rule.get("allowed") and not prior.get("allowed", False):
-            raise RuntimeError("replace-envelope cannot widen command classes")
-        prior_timeout = prior.get("timeout_seconds")
-        next_timeout = rule.get("timeout_seconds")
-        if prior_timeout is not None and (next_timeout is None or next_timeout > prior_timeout):
-            raise RuntimeError("replace-envelope cannot widen command timeout")
-    for name, rule in envelope.get("capabilities", {}).items():
-        if rule.get("allowed") and not old.get("capabilities", {}).get(name, {}).get(
-            "allowed", False
-        ):
-            raise RuntimeError("replace-envelope cannot widen capabilities")
-    if not set(old.get("non_goals", [])).issubset(set(envelope.get("non_goals", []))):
-        raise RuntimeError("replace-envelope cannot remove non-goals")
+    require_narrower(old, envelope)
     history = meta.get("execution_envelope_replacements", [])
     if not isinstance(history, list):
         raise RuntimeError("replace-envelope replacement evidence is invalid")
@@ -383,6 +409,28 @@ def replace_bound(meta: dict[str, Any], args: Any, root: Path, replaced_at: str)
         f"Replaced execution envelope {old_ref} with {args.envelope_ref} "
         f"revision {args.envelope_revision}."
     )
+
+
+def require_narrower(old: dict[str, Any], envelope: dict[str, Any]) -> None:
+    """Apply the same non-widening constraints to replacement and recovery."""
+    for access in ("read", "write"):
+        if not set(envelope["path_scope"][access]).issubset(set(old["path_scope"][access])):
+            raise RuntimeError("replace-envelope cannot widen path scope")
+    for name, rule in envelope["command_classes"].items():
+        prior = old["command_classes"].get(name, {"allowed": False})
+        if rule.get("allowed") and not prior.get("allowed", False):
+            raise RuntimeError("replace-envelope cannot widen command classes")
+        prior_timeout = prior.get("timeout_seconds")
+        next_timeout = rule.get("timeout_seconds")
+        if prior_timeout is not None and (next_timeout is None or next_timeout > prior_timeout):
+            raise RuntimeError("replace-envelope cannot widen command timeout")
+    for name, rule in envelope.get("capabilities", {}).items():
+        if rule.get("allowed") and not old.get("capabilities", {}).get(name, {}).get(
+            "allowed", False
+        ):
+            raise RuntimeError("replace-envelope cannot widen capabilities")
+    if not set(old.get("non_goals", [])).issubset(set(envelope.get("non_goals", []))):
+        raise RuntimeError("replace-envelope cannot remove non-goals")
 
 
 def valid_replacements(value: object) -> bool:

@@ -131,5 +131,6 @@ worktree of the configured product on that exact branch. The command checks the 
 rejects active identity conflicts and live retry claims, and retains the old
 and new identities and reason in the task history. If an execution envelope was
 bound, recovery atomically retires it, records its reference, revisions and digest,
-and blocks execution until a later owner binds a fresh envelope. This does not
+and blocks execution until a later owner binds a distinct successor envelope
+whose permissions do not widen the retired authority. This does not
 bypass execution-envelope or project binding checks.

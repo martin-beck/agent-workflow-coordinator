@@ -344,6 +344,7 @@ FIELDS = set(REQ) | {
     "execution_envelope_digest",
     "execution_envelope",
     "execution_envelope_rebind_required",
+    "execution_envelope_retired",
     "execution_reservation",
     "execution_result",
     "execution_abandonments",
@@ -1497,8 +1498,7 @@ def live_execution_reservation(meta: Meta) -> Meta | None:
     return valid_reservation if expires > dt.datetime.now(dt.UTC) else None
 
 
-def require_no_execution_reservation(meta: Meta) -> None:
-    execution_envelope.require_no_execution_reservation(meta)
+require_no_execution_reservation = execution_envelope.require_no_execution_reservation
 
 
 def reference_errors(path: Path, meta: Meta) -> list[str]:
@@ -1642,7 +1642,6 @@ def require_claimed_worker_absent(meta: Meta) -> None:
 
 
 def legacy_recovery_admitted(args: argparse.Namespace, meta: Meta) -> bool:
-    """Admit an explicitly acknowledged recovery of a pre-identity legacy claim."""
     if not getattr(args, "allow_legacy_without_identity", False):
         return False
     if "claim_process" in meta:
@@ -2917,6 +2916,7 @@ def apply_bind_envelope(args: argparse.Namespace, meta: Meta) -> str:
                 f"Execution envelope {args.envelope_ref} is already bound."
             )
         raise RuntimeError("bind-envelope requires an unbound execution envelope")
+    execution_envelope.check_recovered_successor(meta, args, envelope)
     meta.update(
         execution_envelope_ref=args.envelope_ref,
         execution_envelope_revision=args.envelope_revision,

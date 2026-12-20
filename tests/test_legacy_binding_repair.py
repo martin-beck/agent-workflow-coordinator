@@ -154,6 +154,63 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                 )
             self.assertEqual(self.meta, value)
 
+    def test_complete_audit_rejects_private_identity(self) -> None:
+        branch = "feature/ai" + "-ws"
+        value = {**self.meta, "branch": branch}
+        args = argparse.Namespace(**{**vars(self.args), "old_branch": branch})
+        with self.assertRaisesRegex(RuntimeError, "audit must be privacy-safe"):
+            h.apply_recover_worktree_binding(args, value, [])
+        self.assertEqual(branch, value["branch"])
+
+    def test_recovered_envelope_requires_nonwidening_successor(self) -> None:
+        binding = bound_envelope()
+        value = {**self.meta, **binding}
+        h.apply_recover_worktree_binding(self.args, value, [])
+        value.update(
+            status="in_progress",
+            owner="worker",
+            claim_expires="2099-01-01T00:00:00+00:00",
+            spec_ref="spec.json",
+            spec_revision=1,
+        )
+        old = binding["execution_envelope"]
+        assert isinstance(old, dict)
+        successor = {**old, "envelope_id": "AR-0001-e2", "envelope_revision": 2, "task_revision": 4}
+        args = argparse.Namespace(
+            task="AR-0001",
+            owner="worker",
+            expected_revision=4,
+            envelope_ref="envelopes/AR-0001-e2.json",
+            envelope_revision=2,
+        )
+        for field, widened in (
+            ("path_scope", {"read": ["src", "tests"], "write": ["src"]}),
+            ("command_classes", {"test": {"allowed": True}, "source-write": {"allowed": True}}),
+            ("capabilities", {"network": {"allowed": True}}),
+            ("non_goals", []),
+        ):
+            candidate = {**successor, field: widened}
+            before = dict(value)
+            with (
+                self.subTest(field=field),
+                patch.object(
+                    h,
+                    "bind_envelope_candidate",
+                    return_value=(candidate, execution_envelope.canonical_digest(candidate)),
+                ),
+                self.assertRaisesRegex(RuntimeError, "widen|non-goals"),
+            ):
+                h.apply_bind_envelope(args, value)
+            self.assertEqual(before, value)
+        with patch.object(
+            h,
+            "bind_envelope_candidate",
+            return_value=(successor, execution_envelope.canonical_digest(successor)),
+        ):
+            h.apply_bind_envelope(args, value)
+        self.assertNotIn("execution_envelope_rebind_required", value)
+        self.assertNotIn("execution_envelope_retired", value)
+
     def test_active_or_unresolved_authority_rejected(self) -> None:
         changes: tuple[dict[str, object], ...] = (
             {"status": "in_progress"},

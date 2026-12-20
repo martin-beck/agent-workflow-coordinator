@@ -247,6 +247,15 @@ def binding_recovery_args(**changes: object) -> argparse.Namespace:
 
 
 class SQLiteStorageTest(unittest.TestCase):
+    def test_binding_recovery_sqlite_rejects_private_audit(self) -> None:
+        self.configure_core(backend="sqlite")
+        branch = "feature/ai" + "-ws"
+        backend = self.create([task("AR-0001", branch=branch, worktree_key="old-worker")])
+        before = backend.load_tasks()
+        with self.assertRaisesRegex(RuntimeError, "audit must be privacy-safe"):
+            CORE.mutate(binding_recovery_args(old_branch=branch), "recover-worktree-binding")
+        self.assertEqual(before, backend.load_tasks())
+
     def test_binding_recovery_sqlite_audit_and_exact_fences(self) -> None:
         self.configure_core(backend="sqlite")
         binding = bound_envelope()

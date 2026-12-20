@@ -90,14 +90,20 @@ def recover(namespace: dict[str, Any], args: Any, meta: dict[str, Any], tasks: l
     ):
         raise RuntimeError("binding recovery note must be a single privacy-safe line")
     runtime.retry_circuit.require_no_live_reservation(meta, runtime.now())
-    retired = retire_envelope(runtime, meta)
-    meta.update(branch=args.branch, worktree_key=args.worktree_key)
+    candidate = dict(meta)
+    retired = retire_envelope(runtime, candidate)
     new_key = args.worktree_key or "none"
     new_branch = args.branch or "none"
-    return (
+    note = (
         f"Recovered worktree binding {args.old_worktree_key} on {args.old_branch} to "
         f"{new_key} on {new_branch}: {args.note.strip()}{retired}"
     )
+    if runtime.private_text_errors(Path("tasks/recovery.md"), note):
+        raise RuntimeError("binding recovery audit must be privacy-safe")
+    candidate.update(branch=args.branch, worktree_key=args.worktree_key)
+    meta.clear()
+    meta.update(candidate)
+    return note
 
 
 def retire_envelope(runtime: Any, meta: dict[str, Any]) -> str:
@@ -127,6 +133,7 @@ def retire_envelope(runtime: Any, meta: dict[str, Any]) -> str:
     digest = meta["execution_envelope_digest"]
     revision = meta["execution_envelope_revision"]
     task_revision = meta["execution_envelope_task_revision"]
+    meta["execution_envelope_retired"] = {field: meta[field] for field in fields}
     for field in fields:
         meta.pop(field, None)
     meta["execution_envelope_rebind_required"] = True

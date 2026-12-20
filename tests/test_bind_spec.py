@@ -174,6 +174,34 @@ class BindSpecTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "newly bound"):
             core.run_envelope_timeout(argparse.Namespace(task="AR-0001"))
 
+    def test_complete_binding_recovery_git_rejects_private_audit(self) -> None:
+        self.make_task()
+        path, meta, body = core.locate("AR-0001")
+        meta.update(
+            status="open",
+            owner="",
+            claim_expires="",
+            branch="feature/ai" + "-ws",
+            worktree_key="old-worker",
+        )
+        core.write_task(path, meta, body)
+        before = path.read_bytes()
+        args = argparse.Namespace(
+            task="AR-0001",
+            expected_revision=1,
+            old_branch="feature/ai" + "-ws",
+            old_worktree_key="old-worker",
+            branch="",
+            worktree_key="",
+            note="verified inactive",
+        )
+        with (
+            patch.object(core, "sync_replica_before_write"),
+            self.assertRaisesRegex(RuntimeError, "audit must be privacy-safe"),
+        ):
+            core.mutate(args, "recover-worktree-binding")
+        self.assertEqual(before, path.read_bytes())
+
     def write_policy_and_spec(self) -> None:
         (self.root / "task-spec-policy.json").write_text(
             json.dumps(
