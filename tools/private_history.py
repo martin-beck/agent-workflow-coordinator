@@ -86,7 +86,7 @@ def sqlite_candidate(
     core: Any, relative: Path, meta: Any, validated: Any, body: str, note: str, at: str
 ) -> str:
     core = SimpleNamespace(**core)
-    candidate = core._transition_note(body, note, at)
+    candidate: str = core._transition_note(body, note, at)
     previous = privacy_metadata_text(meta) + body
     current = privacy_metadata_text(validated) + candidate
     note_errors(vars(core), relative, previous, current, note)
