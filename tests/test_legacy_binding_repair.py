@@ -392,6 +392,27 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                         [],
                     )
                 git(impostor, "fetch", "-q", str(product), checkpoint)
+                impostor_head = subprocess.run(  # noqa: S603
+                    ["/usr/bin/git", "-C", str(impostor), "rev-parse", "HEAD"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                grafts = impostor / ".git" / "info" / "grafts"
+                grafts.write_text(f"{impostor_head} {checkpoint}\n")
+                with self.assertRaisesRegex(RuntimeError, "descend from"):
+                    h.apply_recover_worktree_binding(
+                        argparse.Namespace(
+                            **{
+                                **vars(args),
+                                "branch": "feature/impostor",
+                                "worktree_key": "impostor",
+                            }
+                        ),
+                        dict(meta),
+                        [],
+                    )
+                grafts.unlink()
                 git(impostor, "replace", "--graft", "HEAD", checkpoint)
                 with self.assertRaisesRegex(RuntimeError, "descend from"):
                     h.apply_recover_worktree_binding(
@@ -405,6 +426,12 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                         dict(meta),
                         [],
                     )
+                git(impostor, "replace", "-d", "HEAD")
+                git(impostor, "worktree", "add", "-qb", "feature/linked", str(root / "linked"))
+                grafts.write_text(f"{impostor_head} {checkpoint}\n")
+                with self.assertRaisesRegex(RuntimeError, "descend from"):
+                    recovery.require_checkpoint_ancestry(h, product, root / "linked", dict(meta))
+                grafts.unlink()
                 with self.assertRaisesRegex(RuntimeError, "requested branch"):
                     h.apply_recover_worktree_binding(
                         argparse.Namespace(**{**vars(args), "branch": "feature/wrong"}),

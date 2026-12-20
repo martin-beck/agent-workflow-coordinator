@@ -78,6 +78,8 @@ def require_checkpoint_ancestry(
         raise RuntimeError("task checkpoint commit is unavailable in the product checkout")
     continuity = runtime.run(
         [
+            "env",
+            "GIT_GRAFT_FILE=/dev/null",
             "git",
             "--no-replace-objects",
             "-C",
