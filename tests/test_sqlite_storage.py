@@ -367,13 +367,36 @@ class SQLiteStorageTest(unittest.TestCase):
         self.assertEqual(before, backend.load_tasks()[0])
 
     def test_private_history_repair_rejects_nested_markdown(self) -> None:
-        entry = "- 2026-09-08T00:00:00+00:00: private /" + "home/user/file.\n  - unrelated\n"
         from tools.sqlite_storage import redact_private_history_entry
 
-        with self.assertRaisesRegex(RuntimeError, "structural markdown"):
-            redact_private_history_entry(
-                entry, hashlib.sha256(entry.encode()).hexdigest(), lambda _: True
-            )
+        for line in ("  - unrelated", "    - unrelated", "    code", "  ~~~", "  | table"):
+            with self.subTest(line=line):
+                entry = "- 2026-09-08T00:00:00+00:00: private /" + "home/user/file.\n" + line + "\n"
+                with self.assertRaisesRegex(RuntimeError, "structural markdown"):
+                    redact_private_history_entry(
+                        entry, hashlib.sha256(entry.encode()).hexdigest(), lambda _: True
+                    )
+
+    def test_sqlite_rejects_private_in_place_envelope_replacement(self) -> None:
+        from test_execution_envelope_replacement import ReplacementTests, _envelope
+
+        replacement = ReplacementTests()
+        meta = replacement._meta()
+        meta["execution_envelope_replacements"] = []
+        path, defaults, body = task("AR-0001")
+        defaults.update(meta)
+        backend = self.create([(path, defaults, body)])
+        self.configure_core(backend="sqlite")
+        before = backend.load_tasks()[0]
+        args = replacement._args()
+        args.envelope_ref = "envelopes/ai" + "-ws-e2.json"
+        with (
+            patch.object(CORE, "require_role_admission"),
+            patch.object(CORE.execution_envelope, "load", return_value=(_envelope(2), "", [])),
+            self.assertRaisesRegex(RuntimeError, "private host alias"),
+        ):
+            CORE.mutate(args, "replace-envelope")
+        self.assertEqual(before, backend.load_tasks()[0])
 
     def test_private_history_repair_rejects_suffix_only_event_match(self) -> None:
         entry = "- 2026-09-08T00:00:00+00:00: prefix: private /" + "home/user/file.\n"
@@ -426,6 +449,24 @@ class SQLiteStorageTest(unittest.TestCase):
         )
         self.assertEqual([], CORE.privacy_errors())
         self.assertEqual(2, backend.load_tasks()[0][1]["task_revision"])
+
+    def test_sqlite_repair_reports_committed_export_failure(self) -> None:
+        entry = "- 2026-09-08T00:00:00+00:00: private /" + "home/user/file.\n"
+        path, meta, _ = task("AR-0001")
+        backend = self.create([(path, meta, entry)])
+        self.configure_core(backend="sqlite")
+        args = argparse.Namespace(
+            task="AR-0001",
+            expected_revision=1,
+            entry_sha256=hashlib.sha256(entry.encode()).hexdigest(),
+        )
+        with (
+            patch.object(CORE, "export_sqlite_projections", side_effect=OSError("injected")),
+            self.assertRaisesRegex(CORE.StorageCommittedError, "SQLITE_COMMITTED_EXPORT_FAILED"),
+        ):
+            CORE.repair_private_history(args)
+        self.assertEqual(2, backend.load_tasks()[0][1]["task_revision"])
+        self.assertNotIn("user/file", backend.load_tasks()[0][2])
 
     def test_private_history_repair_rolls_back_event_updates_on_failure(self) -> None:
         entry = "- 2026-09-08T00:00:00+00:00: private /" + "home/user/file.\n"

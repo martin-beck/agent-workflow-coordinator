@@ -20,6 +20,7 @@ if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[1] == "fast":
 
 import argparse
 import contextlib
+import copy
 import datetime as dt
 import fcntl
 import hashlib
@@ -3498,7 +3499,7 @@ def mutate_sqlite(
 
     def transition(meta: Meta, tasks: list[Task]) -> tuple[str, str]:
         require_policy_unchanged(ROOT, selected_policy)
-        prior_meta = dict(meta)
+        prior_meta = copy.deepcopy(meta)
         prior_body = next(item[2] for item in tasks if item[1]["id"] == args.task)
         note = apply_transition(args, kind, meta, tasks, selected_policy)
         validated = al.next_revision_projection(meta)
