@@ -20,6 +20,7 @@ if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[1] == "fast":
 
 import argparse
 import contextlib
+import copy
 import datetime as dt
 import fcntl
 import hashlib
@@ -32,7 +33,6 @@ import tempfile
 import textwrap
 import time
 import uuid
-from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -53,6 +53,7 @@ if __package__:
         execution_lifecycle,
         execution_receipt,
         mutation_admission,
+        private_history,
         resume_card,
         resume_card_runtime,
         retry_circuit,
@@ -161,6 +162,7 @@ else:
     import execution_receipt  # type: ignore[import-not-found,no-redef]
     import mutation_admission  # type: ignore[import-not-found,no-redef]
     import predicate_ledger_repair as plr  # type: ignore[import-not-found,no-redef]
+    import private_history  # type: ignore[import-not-found,no-redef]
     import resume_card  # type: ignore[import-not-found,no-redef]
     import resume_card_runtime  # type: ignore[import-not-found,no-redef]
     import retry_circuit  # type: ignore[import-not-found,no-redef]
@@ -1364,27 +1366,7 @@ def privacy_errors() -> list[str]:
 
 
 def introduced_content_errors(before: dict[Path, str | None]) -> list[str]:
-    """Reject newly introduced privacy or size findings in mutation-owned files."""
-    errors: list[str] = []
-    for path, previous in before.items():
-        if not path.exists():
-            continue
-        relative = path.relative_to(ROOT)
-        current = path.read_text()
-        previous_text = previous or ""
-        previous_size = len(previous_text.encode()) if previous is not None else 0
-        if path.stat().st_size > 200000 and previous_size <= 200000:
-            errors.append(f"{relative}: state file exceeds 200 KiB")
-        if current == previous_text:
-            continue
-        for regex, label in PRIVATE:
-            if not privacy_pattern_applies(relative, label):
-                continue
-            old_matches = Counter(match.group(0) for match in regex.finditer(previous_text))
-            new_matches = Counter(match.group(0) for match in regex.finditer(current))
-            if new_matches - old_matches:
-                errors.append(f"{relative}: newly introduced {label}")
-    return errors
+    return private_history.introduced_content_errors(globals(), before)
 
 
 def field_errors(path: Path, meta: Meta) -> list[str]:
@@ -3453,6 +3435,7 @@ def _mutate_fenced(
             note = apply_transition(args, kind, meta, all_tasks(), selected_policy)
         except IdempotentMutationError as replay:
             return str(replay)
+        private_history.note_errors(globals(), path.relative_to(ROOT), "", "", note)
         meta["task_revision"] += 1
         meta["updated_at"] = now()
         session_record = git_session_record(args, kind, meta, before)
@@ -3527,8 +3510,13 @@ def mutate_sqlite(
 
     def transition(meta: Meta, tasks: list[Task]) -> tuple[str, str]:
         require_policy_unchanged(ROOT, selected_policy)
+        prior_meta = copy.deepcopy(meta)
+        prior_body = next(item[2] for item in tasks if item[1]["id"] == args.task)
         note = apply_transition(args, kind, meta, tasks, selected_policy)
         validated = al.next_revision_projection(meta)
+        candidate_body = private_history.sqlite_candidate(
+            globals(), selected[0].relative_to(ROOT), prior_meta, validated, prior_body, note, at
+        )
         candidate = [
             (path, validated if item["id"] == args.task else item, text)
             for path, item, text in tasks
@@ -3547,7 +3535,7 @@ def mutate_sqlite(
         if errors:
             raise RuntimeError("transition validation failed:\n" + "\n".join(errors))
         require_policy_unchanged(ROOT, selected_policy)
-        return note, _transition_note(selected[2], note, at)
+        return note, candidate_body
 
     trigger = str(getattr(args, "_session_trigger", kind))
     session_factory = None
@@ -3582,6 +3570,10 @@ def mutate_sqlite(
             f"SQLITE_COMMITTED_EXPORT_FAILED: task={args.task}; revision={expected + 1}; {error}"
         ) from error
     return None
+
+
+def repair_private_history(args: argparse.Namespace) -> None:
+    private_history.repair(globals(), args)
 
 
 def cmd_render_status(*, check: bool) -> None:
@@ -4788,6 +4780,8 @@ def dispatch_bound_standard_command(args: argparse.Namespace) -> int:
     result = dispatch_returning_command(args)
     if result is not None:
         return result
+    if private_history.dispatch(globals(), args):
+        return 0
     if args.cmd in (
         *LIFECYCLE_MUTATION_COMMANDS,
         "repair-legacy-binding",
@@ -5003,6 +4997,7 @@ def main() -> int:
 
     add_parser(commands)
     plr.add_parser(commands)
+    private_history.add_parsers(commands)
     item = commands.add_parser("bind-envelope")
     item.add_argument("task")
     item.add_argument("--owner", required=True)

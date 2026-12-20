@@ -102,6 +102,25 @@ arbitrary project code into the mutation process would enlarge the trusted compu
 
 # Audited predicate-ledger repair
 
+## Private task history recovery
+
+For an inactive, unowned task whose historical note violates the privacy checks,
+`handoffctl inspect-private-history AR-0001` prints only the current revision and
+SHA-256 digests of affected entries and character offsets of trailing candidates.
+Legacy task bodies do not mark where history begins: securely inspect the task
+body and independently confirm the first history entry offset; a timestamped
+description is not history. Preserve any required restricted backup, then run
+`handoffctl repair-private-history AR-0001 --expected-revision REVISION
+--entry-sha256 DIGEST --history-start OFFSET`. The offset is measured in Unicode
+characters in the task body, not the serialized front matter. The command takes the
+execution fence, verifies the exact revision and target, replaces only that
+entry with a digest marker, and records the correction. SQLite also redacts
+matching event notes within the same transaction. Repeat for other entries.
+Ambiguous continuation or nested Markdown is rejected, not silently omitted.
+Run `doctor` and reconcile generated views after recovery. This is not secure
+erasure: old Git commits, backups, SQLite WAL files and free pages can retain
+the original data and must be handled under the project retention policy.
+
 `repair-predicate-ledger` is a narrow recovery transition for a completed,
 inactive, unowned task whose predicate evidence must be refreshed after
 acceptance. It requires the exact task revision, an explicitly named predicate,
