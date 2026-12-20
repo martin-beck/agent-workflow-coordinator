@@ -277,8 +277,8 @@ class SQLiteStorageTest(unittest.TestCase):
         for continuation in ("  ", " ", "\t"):
             body = "# Task\n\n" + entry + "\n" + continuation + "private continuation\n"
             for operation in (
-                lambda: private_history_candidates(body, lambda _: True),
-                lambda: redact_private_history_entry(body, digest, lambda _: True),
+                lambda text=body: private_history_candidates(text, lambda _: True),
+                lambda text=body: redact_private_history_entry(text, digest, lambda _: True),
             ):
                 with (
                     self.subTest(continuation=continuation),

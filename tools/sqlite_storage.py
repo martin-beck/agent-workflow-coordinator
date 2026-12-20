@@ -60,7 +60,7 @@ def validate_private_history_target(meta: Meta, revision: int) -> None:
         raise RuntimeError("private history repair requires an unowned task without execution")
 
 
-def history_entries(body: str) -> list[tuple[int, int, str]]:
+def history_entries(body: str) -> list[tuple[int, int, str]]:  # noqa: C901
     """Find the unambiguous trailing history; legacy task bodies have no history marker."""
     lines = body.splitlines(keepends=True)
     starts: list[int] = []
