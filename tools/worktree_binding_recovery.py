@@ -96,6 +96,28 @@ def require_product_worktree(runtime: Any, args: Any) -> None:
             expected = runtime.repository_slug(runtime.project_binding()["product_repository"])
             if configured != replacement or configured[1] != expected:
                 raise RuntimeError("replacement clone does not match the configured product origin")
+            trusted = runtime.run(
+                ["git", "-C", str(product), "rev-parse", "--verify", "HEAD^{commit}"],
+                check=False,
+            )
+            if trusted.returncode != 0:
+                raise RuntimeError("configured product checkout has no trusted commit")
+            continuity = runtime.run(
+                [
+                    "git",
+                    "-C",
+                    str(descriptor),
+                    "merge-base",
+                    "--is-ancestor",
+                    trusted.stdout.strip(),
+                    "HEAD",
+                ],
+                check=False,
+            )
+            if continuity.returncode != 0:
+                raise RuntimeError(
+                    "replacement clone must descend from the configured product commit"
+                )
         actual = runtime.run(
             ["git", "-C", str(descriptor), "symbolic-ref", "--short", "-q", "HEAD"],
             check=False,

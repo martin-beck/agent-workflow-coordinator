@@ -129,7 +129,8 @@ unowned task with no lease or outstanding execution.
 Supply both `--branch` and `--worktree-key` to replace it with a registered
 worktree or an independent clone of the configured product on that exact branch.
 Independent clones must have the same origin host and repository as the configured
-product checkout. The command checks the exact old identity,
+product checkout, and their current commit must descend from the configured product
+checkout commit. The command checks the exact old identity,
 rejects active identity conflicts and live retry claims, and retains the old
 and new identities and reason in the task history. If an execution envelope was
 bound, recovery atomically retires it, records its reference, revisions and digest,

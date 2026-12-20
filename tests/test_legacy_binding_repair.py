@@ -343,6 +343,34 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                 ),
             ):
                 h.apply_recover_worktree_binding(args, dict(self.meta), [])
+                impostor = root / "impostor"
+                impostor.mkdir()
+                git(impostor, "init", "-q")
+                git(
+                    impostor,
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "unrelated fixture",
+                )
+                git(impostor, "checkout", "-qb", "feature/impostor")
+                git(impostor, "remote", "add", "origin", "https://github.com/owner/product.git")
+                with self.assertRaisesRegex(RuntimeError, "descend from"):
+                    h.apply_recover_worktree_binding(
+                        argparse.Namespace(
+                            **{
+                                **vars(args),
+                                "branch": "feature/impostor",
+                                "worktree_key": "impostor",
+                            }
+                        ),
+                        dict(self.meta),
+                        [],
+                    )
                 with self.assertRaisesRegex(RuntimeError, "requested branch"):
                     h.apply_recover_worktree_binding(
                         argparse.Namespace(**{**vars(args), "branch": "feature/wrong"}),
