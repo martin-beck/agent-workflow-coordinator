@@ -294,12 +294,70 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                     check=True,
                     capture_output=True,
                 )
-                with self.assertRaisesRegex(RuntimeError, "configured product worktree"):
+                with self.assertRaisesRegex(RuntimeError, "configured product origin"):
                     h.apply_recover_worktree_binding(
                         argparse.Namespace(**{**vars(args), "worktree_key": "unrelated"}),
                         dict(self.meta),
                         [],
                     )
+
+    def test_replacement_accepts_only_independent_clone_of_configured_product(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            product = root / "product"
+            product.mkdir()
+
+            def git(directory: Path, *args: str) -> None:
+                subprocess.run(  # noqa: S603
+                    ["/usr/bin/git", "-C", str(directory), *args], check=True, capture_output=True
+                )
+
+            git(product, "init", "-q")
+            git(
+                product,
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            )
+            git(root, "clone", "-q", str(product), "independent")
+            clone = root / "independent"
+            git(clone, "checkout", "-qb", "feature/clone")
+            git(product, "remote", "add", "origin", "https://github.com/owner/product.git")
+            git(clone, "remote", "set-url", "origin", "git@github.com:owner/product.git")
+            args = argparse.Namespace(
+                **{**vars(self.args), "branch": "feature/clone", "worktree_key": "independent"}
+            )
+            with (
+                patch.object(
+                    h,
+                    "config",
+                    return_value={"projects_root": str(root), "product_worktree": "product"},
+                ),
+                patch.object(
+                    h, "project_binding", return_value={"product_repository": "owner/product"}
+                ),
+            ):
+                h.apply_recover_worktree_binding(args, dict(self.meta), [])
+                with self.assertRaisesRegex(RuntimeError, "requested branch"):
+                    h.apply_recover_worktree_binding(
+                        argparse.Namespace(**{**vars(args), "branch": "feature/wrong"}),
+                        dict(self.meta),
+                        [],
+                    )
+                for foreign in (
+                    "https://github.com/owner/foreign.git",
+                    "https://example.invalid/owner/product.git",
+                    "https://github.com:8443/owner/product.git",
+                ):
+                    with self.subTest(foreign=foreign):
+                        git(clone, "remote", "set-url", "origin", foreign)
+                        with self.assertRaisesRegex(RuntimeError, "configured product origin"):
+                            h.apply_recover_worktree_binding(args, dict(self.meta), [])
 
 
 if __name__ == "__main__":

@@ -127,7 +127,9 @@ validates the complete ledger before it can commit.
 --old-worktree-key KEY --note REASON` clears a complete stale binding on an open,
 unowned task with no lease or outstanding execution.
 Supply both `--branch` and `--worktree-key` to replace it with a registered
-worktree of the configured product on that exact branch. The command checks the exact old identity,
+worktree or an independent clone of the configured product on that exact branch.
+Independent clones must have the same origin host and repository as the configured
+product checkout. The command checks the exact old identity,
 rejects active identity conflicts and live retry claims, and retains the old
 and new identities and reason in the task history. If an execution envelope was
 bound, recovery atomically retires it, records its reference, revisions and digest,

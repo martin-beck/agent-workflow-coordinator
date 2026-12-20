@@ -5,6 +5,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit
 
 
 def add_parser(commands: Any) -> None:
@@ -37,8 +38,26 @@ def require_recoverable(runtime: Any, args: Any, meta: dict[str, Any]) -> None:
         raise RuntimeError("retained worktree identity does not match")
 
 
+def remote_identity(runtime: Any, repository: Path) -> tuple[str, str]:
+    """Identify a remote by its host and repository, independently of SSH/HTTPS."""
+    result = runtime.run(["git", "-C", str(repository), "remote", "get-url", "origin"], check=False)
+    origin = result.stdout.strip()
+    if result.returncode != 0:
+        raise RuntimeError("replacement clone requires a configured product origin")
+    if origin.startswith("git@") and ":" in origin:
+        host, path = origin[4:].split(":", 1)
+    else:
+        parsed = urlsplit(origin)
+        if parsed.scheme not in {"https", "ssh", "git"} or not parsed.hostname:
+            raise RuntimeError("replacement clone requires a network product origin")
+        if parsed.port is not None or parsed.query or parsed.fragment:
+            raise RuntimeError("replacement clone origin is not a canonical product origin")
+        host, path = parsed.hostname, parsed.path
+    return host.lower(), runtime.repository_slug(path)
+
+
 def require_product_worktree(runtime: Any, args: Any) -> None:
-    """Require the exact direct child to be a registered product worktree on the branch."""
+    """Require the exact direct child to be a product checkout on the branch."""
     settings = runtime.config()
     projects_root = Path(str(settings["projects_root"]))
     product = projects_root / str(settings["product_worktree"])
@@ -52,10 +71,31 @@ def require_product_worktree(runtime: Any, args: Any) -> None:
             for path, _head, branch in runtime.parse_worktree_listing(listed.stdout)
             if path.resolve() == target.resolve()
         ]
-        if len(matches) != 1 or matches[0][1] != args.branch:
-            raise RuntimeError(
-                "replacement must be the configured product worktree on the requested branch"
+        if matches:
+            if len(matches) != 1 or matches[0][1] != args.branch:
+                raise RuntimeError("replacement product worktree is not on the requested branch")
+        else:
+            dot_git = descriptor / ".git"
+            root = runtime.run(
+                ["git", "-C", str(descriptor), "rev-parse", "--show-toplevel"], check=False
             )
+            if (
+                not dot_git.is_dir()
+                or dot_git.is_symlink()
+                or root.returncode != 0
+                or Path(root.stdout.strip()).resolve() != target.resolve()
+            ):
+                raise RuntimeError("replacement must be a configured product worktree or clone")
+            try:
+                configured = remote_identity(runtime, product)
+                replacement = remote_identity(runtime, descriptor)
+            except (RuntimeError, ValueError) as error:
+                raise RuntimeError(
+                    "replacement clone does not match the configured product origin"
+                ) from error
+            expected = runtime.repository_slug(runtime.project_binding()["product_repository"])
+            if configured != replacement or configured[1] != expected:
+                raise RuntimeError("replacement clone does not match the configured product origin")
         actual = runtime.run(
             ["git", "-C", str(descriptor), "symbolic-ref", "--short", "-q", "HEAD"],
             check=False,
