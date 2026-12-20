@@ -56,7 +56,44 @@ def remote_identity(runtime: Any, repository: Path) -> tuple[str, str]:
     return host.lower(), runtime.repository_slug(path)
 
 
-def require_product_worktree(runtime: Any, args: Any) -> None:
+def require_checkpoint_ancestry(
+    runtime: Any, product: Path, clone: Path, meta: dict[str, Any]
+) -> None:
+    trusted = meta.get("checkpoint_commit")
+    if not isinstance(trusted, str) or not runtime.re.fullmatch(r"[0-9a-f]{40}", trusted):
+        raise RuntimeError("independent clone recovery requires a durable task checkpoint commit")
+    exists = runtime.run(
+        [
+            "git",
+            "--no-replace-objects",
+            "-C",
+            str(product),
+            "cat-file",
+            "-e",
+            f"{trusted}^{{commit}}",
+        ],
+        check=False,
+    )
+    if exists.returncode != 0:
+        raise RuntimeError("task checkpoint commit is unavailable in the product checkout")
+    continuity = runtime.run(
+        [
+            "git",
+            "--no-replace-objects",
+            "-C",
+            str(clone),
+            "merge-base",
+            "--is-ancestor",
+            trusted,
+            "HEAD",
+        ],
+        check=False,
+    )
+    if continuity.returncode != 0:
+        raise RuntimeError("replacement clone must descend from the durable task checkpoint commit")
+
+
+def require_product_worktree(runtime: Any, args: Any, meta: dict[str, Any]) -> None:
     """Require the exact direct child to be a product checkout on the branch."""
     settings = runtime.config()
     projects_root = Path(str(settings["projects_root"]))
@@ -96,28 +133,7 @@ def require_product_worktree(runtime: Any, args: Any) -> None:
             expected = runtime.repository_slug(runtime.project_binding()["product_repository"])
             if configured != replacement or configured[1] != expected:
                 raise RuntimeError("replacement clone does not match the configured product origin")
-            trusted = runtime.run(
-                ["git", "-C", str(product), "rev-parse", "--verify", "HEAD^{commit}"],
-                check=False,
-            )
-            if trusted.returncode != 0:
-                raise RuntimeError("configured product checkout has no trusted commit")
-            continuity = runtime.run(
-                [
-                    "git",
-                    "-C",
-                    str(descriptor),
-                    "merge-base",
-                    "--is-ancestor",
-                    trusted.stdout.strip(),
-                    "HEAD",
-                ],
-                check=False,
-            )
-            if continuity.returncode != 0:
-                raise RuntimeError(
-                    "replacement clone must descend from the configured product commit"
-                )
+            require_checkpoint_ancestry(runtime, product, descriptor, meta)
         actual = runtime.run(
             ["git", "-C", str(descriptor), "symbolic-ref", "--short", "-q", "HEAD"],
             check=False,
@@ -142,7 +158,7 @@ def recover(namespace: dict[str, Any], args: Any, meta: dict[str, Any], tasks: l
     if (args.branch, args.worktree_key) == (args.old_branch, args.old_worktree_key):
         raise RuntimeError("replacement worktree identity must differ")
     if args.branch:
-        require_product_worktree(runtime, args)
+        require_product_worktree(runtime, args, meta)
     if not isinstance(args.note, str) or not args.note.strip() or len(args.note) > 500:
         raise RuntimeError("binding recovery requires a bounded nonempty note")
     if (

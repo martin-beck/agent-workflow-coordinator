@@ -329,6 +329,13 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
             git(clone, "checkout", "-qb", "feature/clone")
             git(product, "remote", "add", "origin", "https://github.com/owner/product.git")
             git(clone, "remote", "set-url", "origin", "git@github.com:owner/product.git")
+            checkpoint = subprocess.run(  # noqa: S603
+                ["/usr/bin/git", "-C", str(product), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            meta = {**self.meta, "checkpoint_commit": checkpoint}
             args = argparse.Namespace(
                 **{**vars(self.args), "branch": "feature/clone", "worktree_key": "independent"}
             )
@@ -342,7 +349,20 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                     h, "project_binding", return_value={"product_repository": "owner/product"}
                 ),
             ):
-                h.apply_recover_worktree_binding(args, dict(self.meta), [])
+                with self.assertRaisesRegex(RuntimeError, "durable task checkpoint"):
+                    h.apply_recover_worktree_binding(args, dict(self.meta), [])
+                git(
+                    product,
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "later main commit",
+                )
+                h.apply_recover_worktree_binding(args, dict(meta), [])
                 impostor = root / "impostor"
                 impostor.mkdir()
                 git(impostor, "init", "-q")
@@ -368,13 +388,27 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                                 "worktree_key": "impostor",
                             }
                         ),
-                        dict(self.meta),
+                        dict(meta),
+                        [],
+                    )
+                git(impostor, "fetch", "-q", str(product), checkpoint)
+                git(impostor, "replace", "--graft", "HEAD", checkpoint)
+                with self.assertRaisesRegex(RuntimeError, "descend from"):
+                    h.apply_recover_worktree_binding(
+                        argparse.Namespace(
+                            **{
+                                **vars(args),
+                                "branch": "feature/impostor",
+                                "worktree_key": "impostor",
+                            }
+                        ),
+                        dict(meta),
                         [],
                     )
                 with self.assertRaisesRegex(RuntimeError, "requested branch"):
                     h.apply_recover_worktree_binding(
                         argparse.Namespace(**{**vars(args), "branch": "feature/wrong"}),
-                        dict(self.meta),
+                        dict(meta),
                         [],
                     )
                 for foreign in (
@@ -385,7 +419,7 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                     with self.subTest(foreign=foreign):
                         git(clone, "remote", "set-url", "origin", foreign)
                         with self.assertRaisesRegex(RuntimeError, "configured product origin"):
-                            h.apply_recover_worktree_binding(args, dict(self.meta), [])
+                            h.apply_recover_worktree_binding(args, dict(meta), [])
 
 
 if __name__ == "__main__":
