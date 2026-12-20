@@ -45,6 +45,13 @@ authoritative revision, task status and owner unchanged.
 | `release` | `in_progress` | current owner | chosen non-active state, owner and lease cleared |
 | `recover-expired` | expired `in_progress` | exact revision; a verified claim-time worker identity must now be absent unless a validated exact-current session exists; pre-identity records require explicit `--allow-legacy-without-identity` | `open`, ownership cleared; restores `next_action` only from an exact-current session snapshot |
 | `run` record | `in_progress`, unexpired | owner and current revision | bounded result recorded |
+| `repair-private-history` | inactive, unowned, no active execution | exact revision, independently confirmed legacy history boundary and unique private entry digest; exclusive execution fence | one history entry redacted, digest retained, revision incremented |
+
+Private-history correction and privacy admission are implementation-tested
+extensions, not actions represented by the existing bounded TLA+ lifecycle
+model. SQLite commits the corrected task and associated event notes in one
+transaction; generated projections can be reconstructed after a crash. This
+does not establish secure erasure of prior storage or backups.
 
 The model includes `accept` as a status-preserving, exact-revision transition.
 Its task-spec and evidence-field validation is checked by the concrete Git/SQLite
