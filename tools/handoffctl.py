@@ -329,6 +329,7 @@ FIELDS = set(REQ) | {
     "worktree_key",
     "branch",
     "checkpoint_commit",
+    "product_history_anchor",
     "plan",
     "depends_on",
     "observed_branch",
@@ -3004,7 +3005,6 @@ def require_optional_revision(args: argparse.Namespace, meta: Meta) -> None:
 
 
 def apply_checkpoint(args: argparse.Namespace, meta: Meta) -> str:
-    """Attach the exact source commit to the task before recording its snapshot."""
     if meta.get("owner") != args.owner:
         raise RuntimeError(f"{args.task} is owned by {meta.get('owner') or 'nobody'}")
     if args.expected_revision != meta["task_revision"]:
@@ -3012,9 +3012,9 @@ def apply_checkpoint(args: argparse.Namespace, meta: Meta) -> str:
             f"stale revision: expected {args.expected_revision}, current {meta['task_revision']}"
         )
     require_role_admission(str(args.owner))
-    from tools.worktree_binding_recovery import require_checkpoint_binding
+    from tools.worktree_binding_recovery import apply_checkpoint_binding
 
-    require_checkpoint_binding(args, meta)
+    apply_checkpoint_binding(args, meta)
     meta["checkpoint_commit"] = str(args.source_commit)
     return f"Checkpointed source commit {args.source_commit}."
 

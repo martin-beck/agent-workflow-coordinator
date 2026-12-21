@@ -78,7 +78,7 @@ def remote_identity(runtime: Any, repository: Path) -> tuple[str, str]:
 def require_checkpoint_ancestry(
     runtime: Any, product: Path, clone: Path, meta: dict[str, Any]
 ) -> None:
-    trusted = meta.get("checkpoint_commit")
+    trusted = meta.get("product_history_anchor") or meta.get("checkpoint_commit")
     if not isinstance(trusted, str) or not runtime.re.fullmatch(r"[0-9a-f]{40}", trusted):
         raise RuntimeError("independent clone recovery requires a durable task checkpoint commit")
     exists = git(runtime, product, "cat-file", "-e", f"{trusted}^{{commit}}", check=False)
@@ -117,22 +117,59 @@ def require_registered_worktree(runtime: Any, product: Path, target: Path, check
         raise RuntimeError("registered product worktree Git metadata does not match product")
 
 
-def require_checkpoint_binding(args: Any, meta: dict[str, Any]) -> None:
+def apply_checkpoint_binding(args: Any, meta: dict[str, Any]) -> None:
     binding = getattr(args, "checkpoint_binding", None)
     if binding is not None and binding != (meta.get("worktree_key"), meta.get("branch")):
         raise RuntimeError("checkpoint worktree binding changed during capture")
+    if hasattr(args, "checkpoint_anchor_before") and args.checkpoint_anchor_before != meta.get(
+        "product_history_anchor"
+    ):
+        raise RuntimeError("checkpoint product history anchor changed during capture")
+    anchor = getattr(args, "product_history_anchor", None)
+    existing = meta.get("product_history_anchor")
+    if existing and anchor and existing != anchor:
+        raise RuntimeError("checkpoint product history anchor changed during capture")
+    if anchor:
+        meta["product_history_anchor"] = anchor
+
+
+def checkpoint_anchor(runtime: Any, product: Path, meta: dict[str, Any]) -> str:
+    """Use a recorded product ancestor or the configured checkout HEAD for bootstrap."""
+    anchor = meta.get("product_history_anchor")
+    if anchor:
+        if not isinstance(anchor, str) or not runtime.re.fullmatch(r"[0-9a-f]{40}", anchor):
+            raise RuntimeError("invalid product history anchor")
+        if git(runtime, product, "cat-file", "-e", f"{anchor}^{{commit}}", check=False).returncode:
+            raise RuntimeError("product history anchor is unavailable in the product checkout")
+        return anchor
+    previous = meta.get("checkpoint_commit")
+    if (
+        isinstance(previous, str)
+        and runtime.re.fullmatch(r"[0-9a-f]{40}", previous)
+        and not git(
+            runtime, product, "cat-file", "-e", f"{previous}^{{commit}}", check=False
+        ).returncode
+    ):
+        return previous
+    result = git(runtime, product, "rev-parse", "--verify", "HEAD^{commit}", check=False)
+    anchor = result.stdout.strip()
+    if result.returncode or not runtime.re.fullmatch(r"[0-9a-f]{40}", anchor):
+        raise RuntimeError("cannot bootstrap product history anchor from configured checkout")
+    return str(anchor)
 
 
 def checkpoint_source(runtime: Any, args: Any) -> str:
     """Capture the bound product HEAD when checkpointing from the state checkout."""
     _, meta, _ = runtime.locate(args.task)
     args.checkpoint_binding = (meta.get("worktree_key"), meta.get("branch"))
+    args.checkpoint_anchor_before = meta.get("product_history_anchor")
     if not meta.get("worktree_key"):
         return str(
             runtime.run(["git", "-C", str(runtime.ROOT), "rev-parse", "HEAD"]).stdout.strip()
         )
     settings = runtime.config()
     root = Path(str(settings["projects_root"]))
+    product = root / str(settings["product_worktree"])
     branch = str(meta.get("branch") or "")
     if not runtime.valid_binding_branch(branch):
         raise RuntimeError("checkpoint requires the bound product branch")
@@ -140,11 +177,16 @@ def checkpoint_source(runtime: Any, args: Any) -> str:
     with runtime.change_drift.bound_worktree(
         meta, root, str(settings["product_worktree"])
     ) as checkout:
-        require_product_worktree(runtime, binding, meta, checkout=checkout)
+        anchor = checkpoint_anchor(runtime, product, meta)
+        require_product_worktree(
+            runtime, binding, {**meta, "product_history_anchor": anchor}, checkout=checkout
+        )
         actual = git(runtime, checkout, "symbolic-ref", "--short", "-q", "HEAD")
         if actual.stdout.strip() != branch:
             raise RuntimeError("checkpoint worktree branch does not match task")
-        return str(git(runtime, checkout, "rev-parse", "HEAD").stdout.strip())
+        source = str(git(runtime, checkout, "rev-parse", "HEAD").stdout.strip())
+        args.product_history_anchor = anchor
+        return source
 
 
 def require_product_worktree(

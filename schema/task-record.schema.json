@@ -68,6 +68,7 @@
         "worktree_key": {"type": "string", "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
         "branch": {"type": "string"},
         "checkpoint_commit": {"type": "string"},
+        "product_history_anchor": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "plan": {"type": "string"},
         "depends_on": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/taskId"}},
         "observed_branch": {"type": "string"},

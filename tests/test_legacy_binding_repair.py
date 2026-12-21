@@ -372,9 +372,7 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                     replacement, {**self.meta, "checkpoint_commit": checkpoint.source_commit}, []
                 )
                 # The bound independent clone remains checkpointable from state.
-                meta.update(
-                    worktree_key="clone", branch="feature/clone", checkpoint_commit=expected
-                )
+                meta.update(worktree_key="clone", branch="feature/clone", checkpoint_commit="")
                 git(
                     clone,
                     "-c",
@@ -388,6 +386,34 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                 )
                 h.cmd_checkpoint(checkpoint)
                 self.assertEqual(git(clone, "rev-parse", "HEAD"), checkpoint.source_commit)
+                self.assertEqual(expected, checkpoint.product_history_anchor)
+                recovery.apply_checkpoint_binding(checkpoint, meta)
+                meta["checkpoint_commit"] = checkpoint.source_commit
+                git(
+                    clone,
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "second clone progress",
+                )
+                h.cmd_checkpoint(checkpoint)
+                self.assertEqual(git(clone, "rev-parse", "HEAD"), checkpoint.source_commit)
+                self.assertEqual(expected, checkpoint.product_history_anchor)
+                recovery.apply_checkpoint_binding(checkpoint, meta)
+                meta["checkpoint_commit"] = checkpoint.source_commit
+                h.apply_recover_worktree_binding(
+                    replacement,
+                    {
+                        **self.meta,
+                        "checkpoint_commit": meta["checkpoint_commit"],
+                        "product_history_anchor": meta["product_history_anchor"],
+                    },
+                    [],
+                )
                 git(clone, "remote", "set-url", "origin", "https://github.com/owner/foreign.git")
                 with self.assertRaisesRegex(RuntimeError, "configured product origin"):
                     h.cmd_checkpoint(checkpoint)
