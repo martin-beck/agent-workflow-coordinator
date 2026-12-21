@@ -15,7 +15,9 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+from tools import sqlite_recovery_admission as recovery
 from tools import sqlite_recovery_cli
+from tools.mutation_fence import provision_control_binding
 from tools.rollback_control_store import SQLiteBarrierSessionStore, SQLiteRollbackControlStore
 from tools.sqlite_backup import backup_database
 from tools.sqlite_recovery_admission import (
@@ -273,6 +275,85 @@ class RecoveryAdmissionTests(unittest.TestCase):
             observe.return_value.status = "released"
             restore_pair(bundle, destination, self.binding)
         self.assertFalse(destination.exists())
+
+    def test_source_swap_after_admission_rejects_changed_copy(self) -> None:
+        bundle = self.root / "swap-bundle"
+        bundle.mkdir()
+        (bundle / "authority.sqlite3").write_bytes(self.authority.read_bytes())
+        control = bundle / "control.sqlite3"
+        control.write_bytes(self.control.read_bytes())
+        (bundle / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "project_id": "project",
+                    "authority": {},
+                    "control_sha256": hashlib.sha256(control.read_bytes()).hexdigest(),
+                }
+            )
+        )
+        destination = self.root / "swap-target"
+        real_admit = recovery.admit_recovery_pair
+        calls = 0
+
+        def swap_after_admission(*args: object) -> None:
+            nonlocal calls
+            real_admit(*args)  # type: ignore[arg-type]
+            calls += 1
+            if calls == 1:
+                control.rename(bundle / "original-control")
+                control.write_bytes(b"replacement")
+
+        with (
+            patch.object(recovery, "verify_backup"),
+            patch.object(SQLiteBarrierSessionStore, "observe_connection") as observe,
+            patch.object(recovery, "admit_recovery_pair", side_effect=swap_after_admission),
+            self.assertRaisesRegex(RecoveryAdmissionError, "digest does not match"),
+        ):
+            observe.return_value.status = "released"
+            restore_pair(bundle, destination, self.binding)
+        self.assertFalse(destination.exists())
+        self.assertTrue(
+            next(self.root.glob(".recovery-*"), self.root)
+            .joinpath(".recovery-incomplete")
+            .is_file()
+        )
+
+    def test_staging_replacement_during_provisioning_is_rejected(self) -> None:
+        bundle = self.root / "staging-bundle"
+        bundle.mkdir()
+        (bundle / "authority.sqlite3").write_bytes(self.authority.read_bytes())
+        (bundle / "control.sqlite3").write_bytes(self.control.read_bytes())
+        (bundle / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "project_id": "project",
+                    "authority": {},
+                    "control_sha256": hashlib.sha256(self.control.read_bytes()).hexdigest(),
+                }
+            )
+        )
+        destination = self.root / "staging-target"
+        real_provision = provision_control_binding
+
+        def replace_staging(*args: object) -> None:
+            real_provision(*args)  # type: ignore[arg-type]
+            staging = next(self.root.glob(".recovery-*"))
+            original = self.root / "preserved-staging"
+            staging.rename(original)
+            staging.mkdir()
+
+        with (
+            patch.object(recovery, "verify_backup"),
+            patch.object(SQLiteBarrierSessionStore, "observe_connection") as observe,
+            patch.object(recovery, "provision_control_binding", side_effect=replace_staging),
+            self.assertRaisesRegex(RecoveryAdmissionError, "staging directory changed"),
+        ):
+            observe.return_value.status = "released"
+            restore_pair(bundle, destination, self.binding)
+        self.assertFalse(destination.exists())
+        self.assertTrue((self.root / "preserved-staging/.recovery-incomplete").is_file())
 
     def test_publication_never_replaces_existing_directory(self) -> None:
         staging = self.root / "stage"
