@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.20 - 2026-12-21
+
+- Add revision-fenced dependency editing for Git and SQLite authorities, with
+  graph validation and protection for started or completed dependents.
+
 ## 0.7.19 - 2026-12-21
 
 - Recover complete stale worktree and branch bindings through an audited,
