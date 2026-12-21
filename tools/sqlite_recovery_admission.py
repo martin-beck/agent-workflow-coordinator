@@ -56,13 +56,8 @@ def _validate_control(connection: sqlite3.Connection, project_id: str) -> None:
         raise RecoveryAdmissionError("control backup project binding does not match")
     if metadata.get("schema_version") != str(SCHEMA_VERSION):
         raise RecoveryAdmissionError("control backup schema version does not match")
-    sessions = connection.execute(
-        "SELECT * FROM barrier_session WHERE project_id=?", (project_id,)
-    ).fetchall()
-    if len(sessions) != 1:
-        raise RecoveryAdmissionError("control session is not uniquely released")
-    session = SQLiteBarrierSessionStore._decode_observation(project_id, sessions[0])
-    if session.status != "released":
+    session = SQLiteBarrierSessionStore.observe_connection(connection, project_id)
+    if session is None or session.status != "released":
         raise RecoveryAdmissionError("control session is not uniquely released")
     if connection.execute(
         "SELECT 1 FROM barrier WHERE status != ? LIMIT 1", ("released",)
@@ -112,3 +107,31 @@ def admit_recovery_pair(
     _read_control(control, str(binding["project_id"]))
     if _identity(authority) != authority_before or _identity(control) != control_before:
         raise RecoveryAdmissionError("backup artifact changed during admission")
+
+
+def backup_control(source: Path, destination: Path, project_id: str) -> str:
+    """Copy a control database online while the caller holds its coordinator lock.
+
+    The caller must additionally prove that authority writers and control-store
+    transitions are quiescent for the entire paired backup operation.
+    """
+    if destination.exists() or destination.is_symlink():
+        raise RecoveryAdmissionError("control backup destination already exists")
+    source_identity = _identity(source)
+    descriptor = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    os.close(descriptor)
+    try:
+        with (
+            sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True) as original,
+            sqlite3.connect(destination) as copy,
+        ):
+            original.backup(copy, pages=64, sleep=0.05)
+        _read_control(destination, project_id)
+        if _identity(source) != source_identity:
+            raise RecoveryAdmissionError("control source changed during backup")
+        with destination.open("rb") as result:
+            os.fsync(result.fileno())
+        return _digest(destination)
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise

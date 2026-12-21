@@ -11,7 +11,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tools.sqlite_recovery_admission import RecoveryAdmissionError, admit_recovery_pair
+from tools.sqlite_recovery_admission import (
+    RecoveryAdmissionError,
+    admit_recovery_pair,
+    backup_control,
+)
 
 
 class RecoveryAdmissionTests(unittest.TestCase):
@@ -39,7 +43,7 @@ class RecoveryAdmissionTests(unittest.TestCase):
         with (
             patch("tools.sqlite_recovery_admission.verify_backup"),
             patch(
-                "tools.sqlite_recovery_admission.SQLiteBarrierSessionStore._decode_observation"
+                "tools.sqlite_recovery_admission.SQLiteBarrierSessionStore.observe_connection"
             ) as decode,
         ):
             decode.return_value.status = "released"
@@ -84,6 +88,23 @@ class RecoveryAdmissionTests(unittest.TestCase):
         Path(str(self.control) + "-wal").unlink()
         with self.assertRaisesRegex(RecoveryAdmissionError, "distinct"):
             admit_recovery_pair(self.control, {}, self.control, "0" * 64, self.binding)
+
+    def test_control_online_backup_is_distinct_and_never_overwrites(self) -> None:
+        destination = self.root / "control-copy.sqlite"
+        with patch(
+            "tools.sqlite_recovery_admission.SQLiteBarrierSessionStore.observe_connection"
+        ) as observe:
+            observe.return_value.status = "released"
+            digest = backup_control(self.control, destination, "project")
+        self.assertEqual(hashlib.sha256(destination.read_bytes()).hexdigest(), digest)
+        with self.assertRaisesRegex(RecoveryAdmissionError, "already exists"):
+            backup_control(self.control, destination, "project")
+
+    def test_failed_control_backup_does_not_leave_output(self) -> None:
+        destination = self.root / "control-copy.sqlite"
+        with self.assertRaisesRegex(RecoveryAdmissionError, "binding does not match"):
+            backup_control(self.control, destination, "foreign")
+        self.assertFalse(destination.exists())
 
 
 if __name__ == "__main__":
