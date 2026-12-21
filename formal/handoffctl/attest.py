@@ -28,6 +28,7 @@ TIER_BUDGET_SECONDS = {
 EXPECTED_MODELS = {
     "portable-smoke": {"HandoffctlBinding"},
     "pr-fast": {
+        "HandoffctlDependencies",
         "HandoffctlFast",
         "HandoffctlReceiptsFast",
         "HandoffctlPublicationFast",
@@ -35,6 +36,7 @@ EXPECTED_MODELS = {
         "OracleInteractionGates",
     },
     "pr-publication": {
+        "HandoffctlDependencies",
         "HandoffctlBinding",
         "HandoffctlLocks",
         "HandoffctlRun",
@@ -50,6 +52,7 @@ EXPECTED_MODELS = {
         "HandoffctlRecovery",
     },
     "full-exhaustive": {
+        "HandoffctlDependencies",
         "HandoffctlBinding",
         "HandoffctlLocks",
         "HandoffctlRun",

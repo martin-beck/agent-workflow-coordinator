@@ -232,6 +232,25 @@ def sqlite_binding_recovery_worker(start: Any, outcomes: Any) -> None:
         outcomes.put(("accepted", "recovered"))
 
 
+def sqlite_dependency_edit_worker(start: Any, outcomes: Any) -> None:
+    """Compete to edit the same graph node at one expected revision."""
+    start.wait(5)
+    try:
+        CORE.mutate(
+            argparse.Namespace(
+                task="AR-0001",
+                expected_revision=1,
+                dependencies=["AR-0002"],
+                note="race test",
+            ),
+            "edit-dependencies",
+        )
+    except RuntimeError as error:
+        outcomes.put(("rejected", str(error)))
+    else:
+        outcomes.put(("accepted", "edited"))
+
+
 def binding_recovery_args(**changes: object) -> argparse.Namespace:
     values = {
         "task": "AR-0001",
@@ -247,6 +266,71 @@ def binding_recovery_args(**changes: object) -> argparse.Namespace:
 
 
 class SQLiteStorageTest(unittest.TestCase):
+    def test_dependency_edit_sqlite_race_has_one_winner(self) -> None:
+        self.configure_core(backend="sqlite")
+        backend = self.create([task("AR-0001", status="blocked"), task("AR-0002")])
+        CORE.export_sqlite_projections()
+        context = multiprocessing.get_context("fork")
+        start = context.Event()
+        outcomes: Any = context.Queue()
+        workers = [
+            context.Process(target=sqlite_dependency_edit_worker, args=(start, outcomes))
+            for _ in range(2)
+        ]
+        for worker in workers:
+            worker.start()
+        start.set()
+        results = [outcomes.get(timeout=10) for _ in workers]
+        for worker in workers:
+            worker.join(10)
+            self.assertEqual(0, worker.exitcode)
+        self.assertEqual(["accepted", "rejected"], sorted(item[0] for item in results))
+        updated = backend.load_tasks()[0][1]
+        self.assertEqual((2, ["AR-0002"]), (updated["task_revision"], updated["depends_on"]))
+
+    def test_dependency_edit_updates_graph_and_projection_atomically(self) -> None:
+        self.configure_core(backend="sqlite")
+        backend = self.create([task("AR-0001", status="blocked"), task("AR-0002")])
+        CORE.export_sqlite_projections()
+        args = argparse.Namespace(
+            task="AR-0001",
+            expected_revision=1,
+            dependencies=["AR-0002"],
+            note="waiting for dependency",
+        )
+        CORE.mutate(args, "edit-dependencies")
+        updated = backend.load_tasks()[0][1]
+        self.assertEqual(["AR-0002"], updated["depends_on"])
+        self.assertEqual(2, updated["task_revision"])
+        self.assertIn("AR-0002", (self.tasks / "AR-0001-test.md").read_text())
+        with self.assertRaisesRegex(RuntimeError, "stale revision"):
+            CORE.mutate(args, "edit-dependencies")
+        args.expected_revision = 2
+        args.dependencies = ["AR-0001"]
+        with self.assertRaisesRegex(RuntimeError, "self dependency"):
+            CORE.mutate(args, "edit-dependencies")
+        self.assertEqual(updated, backend.load_tasks()[0][1])
+
+    def test_dependency_edit_recovers_projection_after_commit(self) -> None:
+        self.configure_core(backend="sqlite")
+        backend = self.create([task("AR-0001", status="blocked"), task("AR-0002")])
+        CORE.export_sqlite_projections()
+        args = argparse.Namespace(
+            task="AR-0001",
+            expected_revision=1,
+            dependencies=["AR-0002"],
+            note="waiting for dependency",
+        )
+        with (
+            patch.object(CORE, "export_sqlite_projections", side_effect=OSError("injected")),
+            self.assertRaisesRegex(Exception, "SQLITE_COMMITTED_EXPORT_FAILED"),
+        ):
+            CORE.mutate(args, "edit-dependencies")
+        self.assertEqual(["AR-0002"], backend.load_tasks()[0][1]["depends_on"])
+        self.assertEqual(2, backend.load_tasks()[0][1]["task_revision"])
+        CORE.export_sqlite_projections()
+        self.assertIn("AR-0002", (self.tasks / "AR-0001-test.md").read_text())
+
     def test_binding_recovery_sqlite_rejects_private_audit(self) -> None:
         self.configure_core(backend="sqlite")
         branch = "feature/ai" + "-ws"
