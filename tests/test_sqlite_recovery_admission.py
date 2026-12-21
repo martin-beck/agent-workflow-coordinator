@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -11,8 +12,10 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+from tools import sqlite_recovery_cli
 from tools.rollback_control_store import SQLiteBarrierSessionStore, SQLiteRollbackControlStore
 from tools.sqlite_backup import backup_database
 from tools.sqlite_recovery_admission import (
@@ -226,6 +229,49 @@ class RecoveryAdmissionTests(unittest.TestCase):
             restore_pair(bundle, alias / "runtime", self.binding)
         self.assertFalse((target / "runtime").exists())
 
+    def test_command_admission_checks_binding_and_standalone_checkout(self) -> None:
+        root = self.root / "state"
+        root.mkdir()
+        (root / ".git").mkdir()
+        core = ModuleType("recovery_test_core")
+        core.ROOT = root  # type: ignore[attr-defined]
+        core.RUNTIME = root / ".runtime"  # type: ignore[attr-defined]
+        core.project_binding = lambda: {"project_id": "project", "state_repository": "owner/state"}  # type: ignore[attr-defined]
+        core.backend_selection = lambda: {"backend": "sqlite", "project_id": "project"}  # type: ignore[attr-defined]
+        core.project_settings = lambda: {"project_id": "project"}  # type: ignore[attr-defined]
+        core.git_repository_slug = lambda _: "owner/state"  # type: ignore[attr-defined]
+        core.repository_slug = lambda value: value  # type: ignore[attr-defined]
+        core.run = lambda _: SimpleNamespace(stdout=str(root))  # type: ignore[attr-defined]
+        args = argparse.Namespace(bundle=self.root / "bundle", destination=self.root / "backup")
+        with patch("tools.sqlite_recovery_admission.restore_pair") as restore:
+            with patch("pathlib.Path.cwd", return_value=root):
+                sqlite_recovery_cli.restore(core, args)
+            restore.assert_called_once()
+        with patch("tools.sqlite_recovery_admission.backup_pair") as backup:
+            sqlite_recovery_cli.backup(core, args)
+            backup.assert_called_once()
+        with (
+            patch("pathlib.Path.cwd", return_value=self.root),
+            self.assertRaisesRegex(RuntimeError, "state repository root"),
+        ):
+            sqlite_recovery_cli.restore(core, args)
+        with patch("pathlib.Path.cwd", return_value=root):
+            with patch.object(core, "backend_selection", return_value={"backend": "git"}):
+                with self.assertRaisesRegex(RuntimeError, "matching SQLite backend"):
+                    sqlite_recovery_cli.restore(core, args)
+                with self.assertRaisesRegex(RuntimeError, "requires the SQLite backend"):
+                    sqlite_recovery_cli.backup(core, args)
+            with (
+                patch.object(core, "project_settings", return_value={"project_id": "foreign"}),
+                self.assertRaisesRegex(RuntimeError, "profile does not match"),
+            ):
+                sqlite_recovery_cli.restore(core, args)
+            with (
+                patch.object(core, "git_repository_slug", return_value="owner/foreign"),
+                self.assertRaisesRegex(RuntimeError, "origin does not match"),
+            ):
+                sqlite_recovery_cli.restore(core, args)
+
     def test_real_sqlite_roundtrip_preserves_history_and_reopens_fence(self) -> None:
         project = "11111111-1111-4111-8111-111111111111"
         binding = {
@@ -295,7 +341,7 @@ class RecoveryAdmissionTests(unittest.TestCase):
             restored / "coordinator.control.sqlite3", project, restored / "coordinator.sqlite3"
         )
         state = SQLiteBarrierSessionStore(recovered_store).snapshot()
-        self.assertIsNotNone(state)
+        assert state is not None
         self.assertEqual("released", state.status)
 
 

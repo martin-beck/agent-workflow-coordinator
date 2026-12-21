@@ -4,6 +4,7 @@
 """State."""
 
 import sys
+from pathlib import Path
 
 if __name__ in {"__main__", "handoffctl"}:
     existing = sys.modules.get("tools.handoffctl")
@@ -13,7 +14,9 @@ if __name__ in {"__main__", "handoffctl"}:
 
 if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[1] == "fast":
     from fast_receipt_socket import try_socket_fast  # type: ignore[import-not-found]
+    from sqlite_recovery_cli import require_complete  # type: ignore[import-not-found]
 
+    require_complete(Path(__file__).resolve().parent.parent / ".runtime")
     _FAST_EXIT = try_socket_fast(sys.argv[1:])
     if _FAST_EXIT is not None:
         raise SystemExit(_FAST_EXIT)
@@ -35,7 +38,6 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 if not __package__:
@@ -58,6 +60,8 @@ from tools.coordinator_errors import (
 from tools.coordinator_errors import (
     StorageCommittedError as StorageCommittedError,
 )
+from tools.coordinator_paths import inside as inside
+from tools.coordinator_paths import repository_slug as repository_slug
 
 if __package__:
     from . import (
@@ -441,18 +445,6 @@ def project_settings() -> Meta:
     return value
 
 
-def repository_slug(value: object) -> str:
-    text = str(value or "").strip().removesuffix(".git")
-    if "://" in text:
-        text = text.split("://", 1)[1].split("/", 1)[-1]
-    elif text.startswith("git@") and ":" in text:
-        text = text.split(":", 1)[1]
-    text = text.strip("/")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", text):
-        raise RuntimeError(f"invalid GitHub repository identity: {value}")
-    return text.lower()
-
-
 def backend_selection() -> Meta:
     if not BACKEND_CONFIG.exists():
         return {"schema_version": 1, "backend": "git", "legacy": True}
@@ -639,13 +631,6 @@ def git_repository_slug(root: Path) -> str:
     return repository_slug(result.stdout.strip())
 
 
-def inside(candidate: Path, root: Path) -> bool:
-    """Inside."""
-    candidate = candidate.resolve()
-    root = root.resolve()
-    return candidate == root or root in candidate.parents
-
-
 def _assert_storage_binding(binding: Meta) -> None:
     """Check stored identity."""
     selection = backend_selection()
@@ -772,6 +757,8 @@ PRIVATE = (
         "session-like UUID",
     ),
 )
+
+
 def now() -> str:
     return dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat()
 
@@ -4716,7 +4703,8 @@ def dispatch_fast_command(args: argparse.Namespace) -> int:
 
 
 def dispatch_lifecycle_mutation(args: argparse.Namespace) -> None:
-    if (note := mutate(args, args.cmd)) is not None:
+    note = mutate(args, args.cmd)
+    if note is not None:
         print(note)
 
 

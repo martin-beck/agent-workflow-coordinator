@@ -469,6 +469,19 @@ exec "$@"
             timeout=30,
         )
         self.assertEqual(0, init.returncode, init.stdout + init.stderr)
+        marker = self.target / ".runtime/.recovery-incomplete"
+        marker.touch()
+        for entrypoint in ("handoffctl", "handoffctl.py"):
+            denied = subprocess.run(  # noqa: S603
+                [sys.executable, str(self.target / "tools" / entrypoint), "fast", "--help"],
+                cwd=self.target,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(0, denied.returncode)
+            self.assertIn("SQLite recovery is incomplete", denied.stderr)
+        marker.unlink()
         series = self.target / "series.json"
         series.write_text(
             json.dumps(
@@ -567,6 +580,44 @@ exec "$@"
             timeout=30,
         )
         self.assertEqual(0, backup.returncode, backup.stdout + backup.stderr)
+        backup_direct = Path(self.temporary.name) / "backup-direct"
+        from tools import handoffctl as core
+        from tools.sqlite_recovery_admission import backup_pair
+
+        names = (
+            "ROOT",
+            "DATABASE",
+            "CONTROL_DATABASE",
+            "AUTHORITY_MARKER",
+            "AUTHORITY_LIFECYCLE",
+            "AUTHORITY_LOCK",
+            "CONTROL_BINDING",
+            "CONTROL_LOCK",
+        )
+        paths = (
+            self.target,
+            self.target / ".runtime/coordinator.sqlite3",
+            self.target / ".runtime/coordinator.control.sqlite3",
+            self.target / ".runtime/coordinator.authority-marker.json",
+            self.target / ".runtime/coordinator.authority-lifecycle.json",
+            self.target / ".runtime/coordinator.authority.lock",
+            self.target / ".runtime/coordinator.control-binding.json",
+            self.target / ".runtime/.coordinator.control.sqlite3.lock",
+        )
+        previous = Path.cwd()
+        try:
+            os.chdir(self.target)
+            with (
+                patch.multiple(core, **dict(zip(names, paths, strict=True))),  # type: ignore[call-overload]
+                patch.object(
+                    core,
+                    "project_binding",
+                    return_value=json.loads((self.target / "coordinator.binding.json").read_text()),
+                ),
+            ):
+                backup_pair(self.target, backup_direct)
+        finally:
+            os.chdir(previous)
         bundle_before = {path.name: path.read_bytes() for path in bundle.iterdir()}
         self.assertEqual(
             ["authority.sqlite3", "control.sqlite3", "manifest.json"],
@@ -688,16 +739,45 @@ exec "$@"
         self.assertNotEqual(0, denied.returncode)
         self.assertIn("origin does not match", denied.stderr)
         self.assertFalse((foreign / ".runtime").exists())
-        remote = subprocess.run(  # noqa: S603
-            ["/usr/bin/git", "-C", str(foreign), "remote", "set-url", "origin",
-             "https://github.com/owner/state.git"], capture_output=True, text=True, timeout=30,
+        dot_git = foreign / ".git"
+        moved_git = foreign / "git-metadata"
+        dot_git.rename(moved_git)
+        dot_git.symlink_to(moved_git, target_is_directory=True)
+        denied = subprocess.run(  # noqa: S603
+            [sys.executable, str(foreign / "tools/handoffctl"), "restore-sqlite", str(bundle)],
+            cwd=foreign,
+            capture_output=True,
+            text=True,
+            timeout=30,
         )
-        self.assertEqual(0, remote.returncode, remote.stderr)
+        self.assertNotEqual(0, denied.returncode)
+        self.assertIn("standalone state checkout", denied.stderr)
+        self.assertFalse((foreign / ".runtime").exists())
+        dot_git.unlink()
+        moved_git.rename(dot_git)
+        remote_update = subprocess.run(  # noqa: S603
+            [
+                "/usr/bin/git",
+                "-C",
+                str(foreign),
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/owner/state.git",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, remote_update.returncode, remote_update.stderr)
         altered = bundle / "control.sqlite3"
         altered.write_bytes(altered.read_bytes() + b"corrupt")
         denied = subprocess.run(  # noqa: S603
             [sys.executable, str(foreign / "tools/handoffctl"), "restore-sqlite", str(bundle)],
-            cwd=foreign, capture_output=True, text=True, timeout=30,
+            cwd=foreign,
+            capture_output=True,
+            text=True,
+            timeout=30,
         )
         self.assertNotEqual(0, denied.returncode)
         self.assertIn("digest does not match", denied.stderr)

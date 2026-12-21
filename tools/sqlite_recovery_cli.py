@@ -44,7 +44,8 @@ def restore(core: ModuleType, args: argparse.Namespace) -> None:
     top = Path(
         core.run(["git", "-C", str(core.ROOT), "rev-parse", "--show-toplevel"]).stdout.strip()
     )
-    if top.resolve() != core.ROOT.resolve():
+    dot_git = core.ROOT / ".git"
+    if top.resolve() != core.ROOT.resolve() or dot_git.is_symlink() or not dot_git.is_dir():
         raise RuntimeError("restore requires a standalone state checkout")
     if core.git_repository_slug(core.ROOT) != core.repository_slug(binding["state_repository"]):
         raise RuntimeError("restore state origin does not match the project binding")

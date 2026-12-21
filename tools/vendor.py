@@ -103,6 +103,7 @@ SOURCE_FILES: tuple[tuple[str, str], ...] = (
     ("tools/sqlite_recovery_admission.py", "tools/sqlite_recovery_admission.py"),
     ("tools/sqlite_recovery_cli.py", "tools/sqlite_recovery_cli.py"),
     ("tools/coordinator_errors.py", "tools/coordinator_errors.py"),
+    ("tools/coordinator_paths.py", "tools/coordinator_paths.py"),
     ("tools/status_renderer.py", "tools/status_renderer.py"),
     ("tools/task_spec.py", "tools/task_spec.py"),
     ("tools/upgrade_commands.py", "tools/upgrade_commands.py"),
