@@ -98,6 +98,15 @@ def artifact_bytes(root: Path, reference: str) -> bytes | None:
             os.close(fd)
 
 
+def encoded_evidence(value: object) -> bytes | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+
+
 def history_errors(meta: dict[str, Any]) -> list[str]:
     history = meta.get("legacy_acceptance_repairs")
     if history is None:
@@ -108,6 +117,7 @@ def history_errors(meta: dict[str, Any]) -> list[str]:
         if not isinstance(row, dict) or set(row) != {"prior", "prior_digest", "reason", "evidence"}:
             return ["legacy acceptance repair history is malformed"]
         prior, reason, evidence = row["prior"], row["reason"], row["evidence"]
+        evidence_bytes = encoded_evidence(evidence)
         legacy_fields = {"status", "evidence_class", "evidence_ref", "evidence_digest"}
         if (
             not isinstance(prior, dict)
@@ -134,13 +144,17 @@ def history_errors(meta: dict[str, Any]) -> list[str]:
             or not reason.strip()
             or len(reason) > 512
             or any(ord(char) < 32 or ord(char) == 127 for char in reason)
-            or not isinstance(evidence, str)
-            or len(evidence.encode("utf-8")) > _MAX_EVIDENCE
+            or evidence_bytes is None
+            or len(evidence_bytes) > _MAX_EVIDENCE
         ):
             return ["legacy acceptance repair history is invalid"]
     acceptance = meta.get("spec_acceptance")
-    if not isinstance(acceptance, dict) or acceptance.get("evidence_digest") != (
-        "sha256:" + hashlib.sha256(history[-1]["evidence"].encode("utf-8")).hexdigest()
+    final_evidence = encoded_evidence(history[-1]["evidence"])
+    if (
+        final_evidence is None
+        or not isinstance(acceptance, dict)
+        or acceptance.get("evidence_digest")
+        != ("sha256:" + hashlib.sha256(final_evidence).hexdigest())
     ):
         return ["legacy acceptance repair evidence does not match acceptance"]
     return []
@@ -165,7 +179,11 @@ def repair(  # noqa: C901
     if old.get("status") != "pass" or old.get("evidence_digest") != _ZERO:
         raise RuntimeError("legacy acceptance is not a placeholder pass")
     reason = str(args.reason)
-    if not reason.strip() or len(reason) > 512 or any(ord(char) < 32 for char in reason):
+    if (
+        not reason.strip()
+        or len(reason) > 512
+        or any(ord(char) < 32 or ord(char) == 127 for char in reason)
+    ):
         raise RuntimeError("repair reason must be bounded and single-line")
     digest = str(args.evidence_digest)
     if not _DIGEST.fullmatch(digest) or digest == _ZERO:

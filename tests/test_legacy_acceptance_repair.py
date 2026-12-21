@@ -155,6 +155,7 @@ class LegacyAcceptanceRepairTests(TestCase):
             ("evidence_ref", "../proof.txt"),
             ("reason", ""),
             ("reason", "bad\nreason"),
+            ("reason", "bad\x7freason"),
         ):
             with self.subTest(field=field, value=value):
                 previous = getattr(self.args, field)
@@ -321,6 +322,16 @@ class LegacyAcceptanceRepairTests(TestCase):
                 self.assertTrue(repair.history_errors(candidate))
         valid["spec_acceptance"] = None
         self.assertTrue(repair.history_errors(valid))
+
+    def test_validation_reports_surrogate_in_persisted_evidence(self) -> None:
+        self.invoke()
+        self.meta["legacy_acceptance_repairs"][0]["evidence"] = "\ud800"
+        _, _, body = CORE.locate("AR-0001")
+        CORE.write_task(self.path, self.meta, body)
+        loaded = CORE.locate("AR-0001")[1]
+        self.assertIn(
+            "legacy acceptance repair history is invalid", CORE.basic_task_errors(self.path, loaded)
+        )
 
     def test_short_title_validation(self) -> None:
         privacy = lambda _path, value: "private" in value  # noqa: E731
