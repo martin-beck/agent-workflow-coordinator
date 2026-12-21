@@ -397,7 +397,7 @@ def short_title_errors(path: Path, task_id: str, value: object) -> list[str]:
     return lar.short_title_errors(path, task_id, value, private_text_errors)
 
 
-COORDINATOR_VERSION = "0.7.20"
+COORDINATOR_VERSION = "0.7.21"
 DEFAULT_PROJECT_SETTINGS: Meta = {
     "schema_version": 1,
     "project_id": "00000000-0000-4000-8000-000000000000",

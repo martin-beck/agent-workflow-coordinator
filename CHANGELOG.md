@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.21 - 2026-12-21
+
+- Add audited, revision-fenced correction of legacy acceptance evidence while
+  preserving the prior record and rejecting unverifiable replacements.
+- Support paired SQLite backups and isolated recovery with newly provisioned
+  control and fencing identities. Recovery requires trusted private artifacts
+  and does not replace or fence a live authority on another host.
+
 ## 0.7.20 - 2026-12-21
 
 - Add revision-fenced dependency editing for Git and SQLite authorities, with
