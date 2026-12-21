@@ -907,6 +907,17 @@ class SQLiteStorageTest(unittest.TestCase):
             )
         )
 
+    def test_incomplete_recovery_blocks_read_and_mutation_backends(self) -> None:
+        self.configure_core(backend="sqlite")
+        self.create()
+        (CORE.RUNTIME / ".recovery-incomplete").touch()
+        with self.assertRaisesRegex(RuntimeError, "recovery is incomplete"):
+            CORE.storage_backend()
+        with self.assertRaisesRegex(RuntimeError, "recovery is incomplete"):
+            CORE.mutating_sqlite_backend()
+        with self.assertRaisesRegex(RuntimeError, "recovery is incomplete"):
+            CORE._assert_storage_binding(BINDING)
+
     def enable_additive_policy(self) -> bytes:
         """Commit the supported project policy in this backend fixture."""
         payload = (

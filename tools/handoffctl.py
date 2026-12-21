@@ -502,12 +502,18 @@ def storage_backend() -> Backend:
     selection = backend_selection()
     if selection["backend"] == "git":
         return GitBackend()
+    incomplete = RUNTIME / ".recovery-incomplete"
+    if incomplete.exists() or incomplete.is_symlink():
+        raise RuntimeError("SQLite recovery is incomplete; preserve staging and recover explicitly")
     return SQLiteBackend(DATABASE, project_binding(), TASKS)
 
 
 def mutating_sqlite_backend(
     common_guard: "CoordinatorLockGuard | None" = None,
 ) -> SQLiteBackend:
+    incomplete = RUNTIME / ".recovery-incomplete"
+    if incomplete.exists() or incomplete.is_symlink():
+        raise RuntimeError("SQLite recovery is incomplete; preserve staging and recover explicitly")
     if not all(
         path.exists()
         for path in (
@@ -634,6 +640,11 @@ def _assert_storage_binding(binding: Meta) -> None:
     if not selection.get("legacy") and selection.get("project_id") != binding["project_id"]:
         raise RuntimeError("storage backend does not match coordinator binding")
     if selection["backend"] == "sqlite":
+        incomplete = RUNTIME / ".recovery-incomplete"
+        if incomplete.exists() or incomplete.is_symlink():
+            raise RuntimeError(
+                "SQLite recovery is incomplete; preserve staging and recover explicitly"
+            )
         SQLiteBackend(DATABASE, binding, TASKS).load_tasks()
 
 
