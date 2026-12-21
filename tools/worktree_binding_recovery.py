@@ -20,6 +20,15 @@ def add_parser(commands: Any) -> None:
     item.add_argument("--note", required=True)
 
 
+def checkpoint_options(item: Any) -> None:
+    item.add_argument(
+        "--migrate-legacy-state-checkpoint",
+        default="",
+        metavar="STATE_COMMIT",
+        help="explicitly migrate this exact state-only checkpoint to the bound product checkout",
+    )
+
+
 def require_recoverable(runtime: Any, args: Any, meta: dict[str, Any]) -> None:
     if args.expected_revision != meta["task_revision"]:
         raise RuntimeError("stale revision for worktree binding recovery")
@@ -132,6 +141,10 @@ def apply_checkpoint_binding(args: Any, meta: dict[str, Any]) -> None:
     binding = getattr(args, "checkpoint_binding", None)
     if binding is not None and binding != (meta.get("worktree_key"), meta.get("branch")):
         raise RuntimeError("checkpoint worktree binding changed during capture")
+    if hasattr(args, "checkpoint_previous") and args.checkpoint_previous != meta.get(
+        "checkpoint_commit"
+    ):
+        raise RuntimeError("checkpoint source changed during capture")
     if hasattr(args, "checkpoint_anchor_before") and args.checkpoint_anchor_before != meta.get(
         "product_history_anchor"
     ):
@@ -169,12 +182,39 @@ def checkpoint_anchor(runtime: Any, product: Path, meta: dict[str, Any]) -> str:
     return str(anchor)
 
 
+def migrate_legacy_checkpoint(
+    runtime: Any, args: Any, meta: dict[str, Any], product: Path, checkout: Path
+) -> bool:
+    legacy = getattr(args, "migrate_legacy_state_checkpoint", "")
+    if not legacy:
+        return False
+    if meta.get("product_history_anchor"):
+        raise RuntimeError("legacy migration cannot replace an established product checkpoint")
+    if legacy != meta.get("checkpoint_commit") or not runtime.re.fullmatch(r"[0-9a-f]{40}", legacy):
+        raise RuntimeError("legacy migration requires the exact retained checkpoint commit")
+    state_commit = git(runtime, runtime.ROOT, "cat-file", "-e", f"{legacy}^{{commit}}", check=False)
+    product_commit = git(runtime, product, "cat-file", "-e", f"{legacy}^{{commit}}", check=False)
+    clone_commit = git(runtime, checkout, "cat-file", "-e", f"{legacy}^{{commit}}", check=False)
+    if state_commit.returncode or not product_commit.returncode or not clone_commit.returncode:
+        raise RuntimeError("legacy migration requires a state-only checkpoint commit")
+    state_history = git(
+        runtime, runtime.ROOT, "merge-base", "--is-ancestor", legacy, "HEAD", check=False
+    )
+    if state_history.returncode:
+        raise RuntimeError("legacy checkpoint must belong to the state repository history")
+    args.legacy_audit = f" Migrated legacy state checkpoint {legacy}."
+    return True
+
+
 def checkpoint_source(runtime: Any, args: Any) -> str:
     """Capture the bound product HEAD when checkpointing from the state checkout."""
     _, meta, _ = runtime.locate(args.task)
     args.checkpoint_binding = (meta.get("worktree_key"), meta.get("branch"))
     args.checkpoint_anchor_before = meta.get("product_history_anchor")
+    args.checkpoint_previous = meta.get("checkpoint_commit")
     if not meta.get("worktree_key"):
+        if getattr(args, "migrate_legacy_state_checkpoint", ""):
+            raise RuntimeError("legacy checkpoint migration requires a bound product worktree")
         return str(
             runtime.run(["git", "-C", str(runtime.ROOT), "rev-parse", "HEAD"]).stdout.strip()
         )
@@ -189,9 +229,10 @@ def checkpoint_source(runtime: Any, args: Any) -> str:
         meta, root, str(settings["product_worktree"])
     ) as checkout:
         anchor = checkpoint_anchor(runtime, product, meta)
-        require_product_worktree(
-            runtime, binding, {**meta, "product_history_anchor": anchor}, checkout=checkout
-        )
+        candidate = {**meta, "product_history_anchor": anchor}
+        if migrate_legacy_checkpoint(runtime, args, meta, product, checkout):
+            candidate["checkpoint_commit"] = ""
+        require_product_worktree(runtime, binding, candidate, checkout=checkout)
         actual = git(runtime, checkout, "symbolic-ref", "--short", "-q", "HEAD")
         if actual.stdout.strip() != branch:
             raise RuntimeError("checkpoint worktree branch does not match task")

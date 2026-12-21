@@ -2998,7 +2998,6 @@ def apply_owned_change(
 
 
 def require_optional_revision(args: argparse.Namespace, meta: Meta) -> None:
-    """Reject a supplied lifecycle fence without changing legacy owner-only calls."""
     requested = getattr(args, "expected_revision", None)
     if requested is not None and requested != meta["task_revision"]:
         raise RuntimeError(f"stale revision: expected {requested}, current {meta['task_revision']}")
@@ -3016,7 +3015,7 @@ def apply_checkpoint(args: argparse.Namespace, meta: Meta) -> str:
 
     apply_checkpoint_binding(args, meta)
     meta["checkpoint_commit"] = str(args.source_commit)
-    return f"Checkpointed source commit {args.source_commit}."
+    return f"Checkpointed source commit {args.source_commit}." + getattr(args, "legacy_audit", "")
 
 
 def apply_rollback(args: argparse.Namespace, meta: Meta) -> str:
@@ -4879,6 +4878,9 @@ def main() -> int:
     commands.add_parser("board")
     commands.add_parser("metrics")
     item = commands.add_parser("checkpoint")
+    __import__(
+        "tools.worktree_binding_recovery", fromlist=["checkpoint_options"]
+    ).checkpoint_options(item)
     item.add_argument("task")
     item.add_argument("--owner", required=True)
     item.add_argument("--expected-revision", type=int, required=True)

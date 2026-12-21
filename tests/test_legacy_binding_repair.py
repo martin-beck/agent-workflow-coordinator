@@ -525,6 +525,91 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "registered product worktree"):
                     h.cmd_checkpoint(checkpoint)
 
+    def test_explicit_migration_of_legacy_state_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            product, state = root / "product", root / "state"
+            product.mkdir()
+            state.mkdir()
+
+            def git(directory: Path, *args: str) -> str:
+                return subprocess.run(  # noqa: S603
+                    ["/usr/bin/git", "-C", str(directory), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            for repo, message in ((product, "product"), (state, "state")):
+                git(repo, "init", "-q")
+                git(
+                    repo,
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    message,
+                )
+            product_head = git(product, "rev-parse", "HEAD")
+            legacy = git(state, "rev-parse", "HEAD")
+            git(product, "worktree", "add", "-qb", "feature/worker", str(root / "worker"))
+            git(root, "clone", "-q", str(product), "clone")
+            git(root / "clone", "checkout", "-qb", "feature/clone")
+            git(product, "remote", "add", "origin", "https://github.com/owner/product.git")
+            git(
+                root / "clone",
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/owner/product.git",
+            )
+            meta = {
+                **self.meta,
+                "worktree_key": "worker",
+                "branch": "feature/worker",
+                "checkpoint_commit": legacy,
+            }
+            checkpoint = argparse.Namespace(task="AR-0001", owner="worker", expected_revision=4)
+            with (
+                patch.object(h, "ROOT", state),
+                patch.object(h, "invocation_worktree", return_value=None),
+                patch.object(h, "locate", return_value=(state / "task", meta, "")),
+                patch.object(
+                    h,
+                    "config",
+                    return_value={"projects_root": str(root), "product_worktree": "product"},
+                ),
+                patch.object(
+                    h, "project_binding", return_value={"product_repository": "owner/product"}
+                ),
+                patch.object(h, "mutate"),
+            ):
+                for key, branch in (("worker", "feature/worker"), ("clone", "feature/clone")):
+                    with self.subTest(key=key):
+                        meta.update(worktree_key=key, branch=branch, checkpoint_commit=legacy)
+                        checkpoint.migrate_legacy_state_checkpoint = ""
+                        with self.assertRaisesRegex(RuntimeError, "latest task checkpoint"):
+                            h.cmd_checkpoint(checkpoint)
+                        checkpoint.migrate_legacy_state_checkpoint = product_head
+                        with self.assertRaisesRegex(RuntimeError, "exact retained checkpoint"):
+                            h.cmd_checkpoint(checkpoint)
+                        checkpoint.migrate_legacy_state_checkpoint = legacy
+                        h.cmd_checkpoint(checkpoint)
+                        self.assertEqual(product_head, checkpoint.source_commit)
+                        self.assertIn(legacy, checkpoint.legacy_audit)
+                        self.assertEqual(legacy, meta["checkpoint_commit"])
+                        recovery.apply_checkpoint_binding(checkpoint, meta)
+                        with self.assertRaisesRegex(RuntimeError, "established product checkpoint"):
+                            h.cmd_checkpoint(checkpoint)
+                        meta.pop("product_history_anchor")
+                meta["checkpoint_commit"] = product_head
+                checkpoint.migrate_legacy_state_checkpoint = product_head
+                with self.assertRaisesRegex(RuntimeError, "state-only checkpoint"):
+                    h.cmd_checkpoint(checkpoint)
+
     def test_replacement_accepts_only_independent_clone_of_configured_product(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
