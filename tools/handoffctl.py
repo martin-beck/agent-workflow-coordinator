@@ -51,15 +51,15 @@ from tools.coordinator_errors import (
     UUID_PRIVACY_EXEMPT,
     ExternalObservationError,
     RepairRequiredCoordinatorError,
-    ReplicaDivergedError,
-    SubprocessTimeoutError,
 )
 from tools.coordinator_errors import (
     PostCommandReconcileError as PostCommandReconcileError,
 )
+from tools.coordinator_errors import ReplicaDivergedError as ReplicaDivergedError
 from tools.coordinator_errors import (
     StorageCommittedError as StorageCommittedError,
 )
+from tools.coordinator_errors import SubprocessTimeoutError as SubprocessTimeoutError
 from tools.coordinator_paths import inside as inside
 from tools.coordinator_paths import repository_slug as repository_slug
 
