@@ -71,6 +71,47 @@ class RecoveryAdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryAdmissionError, "binding does not match"):
             self.admit()
 
+    def test_malformed_digest_missing_artifacts_and_schema_are_rejected(self) -> None:
+        for value in ("short", "G" * 64, "a" * 63):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(RecoveryAdmissionError, "lowercase SHA-256"),
+            ):
+                self.admit(value)
+        missing = self.root / "missing"
+        with self.assertRaisesRegex(RecoveryAdmissionError, "unavailable"):
+            admit_recovery_pair(missing, {}, self.control, "0" * 64, self.binding)
+        with sqlite3.connect(self.control) as connection:
+            connection.execute(
+                "UPDATE control_meta SET value = ? WHERE key = ?", ("0", "schema_version")
+            )
+        with self.assertRaisesRegex(RecoveryAdmissionError, "schema version"):
+            self.admit()
+
+    def test_restore_rejects_missing_invalid_and_foreign_manifests(self) -> None:
+        bundle = self.root / "bad-bundle"
+        bundle.mkdir()
+        destination = self.root / "not-created"
+        with self.assertRaisesRegex(RecoveryAdmissionError, "manifest is unavailable"):
+            restore_pair(bundle, destination, self.binding)
+        manifest = bundle / "manifest.json"
+        manifest.write_text("{")
+        with self.assertRaisesRegex(RecoveryAdmissionError, "manifest is invalid"):
+            restore_pair(bundle, destination, self.binding)
+        for value in (
+            {},
+            {
+                "schema_version": 1,
+                "project_id": "foreign",
+                "authority": {},
+                "control_sha256": "0" * 64,
+            },
+        ):
+            manifest.write_text(json.dumps(value))
+            with self.assertRaisesRegex(RecoveryAdmissionError, "does not match"):
+                restore_pair(bundle, destination, self.binding)
+        self.assertFalse(destination.exists())
+
     def test_unresolved_barriers_and_intents_are_rejected(self) -> None:
         for insert, delete in (
             ("INSERT INTO barrier VALUES (\u0027held\u0027)", "DELETE FROM barrier"),
