@@ -3012,6 +3012,9 @@ def apply_checkpoint(args: argparse.Namespace, meta: Meta) -> str:
             f"stale revision: expected {args.expected_revision}, current {meta['task_revision']}"
         )
     require_role_admission(str(args.owner))
+    from tools.worktree_binding_recovery import require_checkpoint_binding
+
+    require_checkpoint_binding(args, meta)
     meta["checkpoint_commit"] = str(args.source_commit)
     return f"Checkpointed source commit {args.source_commit}."
 
@@ -3741,11 +3744,14 @@ def cmd_metrics() -> None:
 
 
 def cmd_checkpoint(args: argparse.Namespace) -> None:
-    """Capture a bounded task checkpoint before mutating task authority."""
+    from tools import worktree_binding_recovery
+
     if invocation_worktree() is not None:
         args.source_commit = run(["git", "rev-parse", "HEAD"]).stdout.strip()
     else:
-        args.source_commit = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).stdout.strip()
+        args.source_commit = worktree_binding_recovery.checkpoint_source(
+            sys.modules[__name__], args
+        )
     mutate(args, "checkpoint")
 
 

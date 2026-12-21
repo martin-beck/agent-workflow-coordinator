@@ -303,6 +303,78 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                         dict(self.meta),
                         [],
                     )
+                # The product registry still lists this path and branch, but its
+                # checkout now belongs to a different repository.
+                worker = root / "new-worker"
+                (worker / ".git").rename(worker / ".git.original")
+                subprocess.run(  # noqa: S603
+                    ["/usr/bin/git", "-C", str(worker), "init", "-qb", "feature/new"],
+                    check=True,
+                    capture_output=True,
+                )
+                with self.assertRaisesRegex(RuntimeError, "registered product worktree"):
+                    h.apply_recover_worktree_binding(args, dict(self.meta), [])
+
+    def test_state_checkpoint_uses_product_head_for_clone_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            product = root / "product"
+            product.mkdir()
+
+            def git(directory: Path, *args: str) -> str:
+                return subprocess.run(  # noqa: S603
+                    ["/usr/bin/git", "-C", str(directory), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            git(product, "init", "-q")
+            git(
+                product,
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            )
+            git(product, "worktree", "add", "-qb", "feature/worker", str(root / "worker"))
+            git(root, "clone", "-q", str(product), "clone")
+            clone = root / "clone"
+            git(clone, "checkout", "-qb", "feature/clone")
+            git(product, "remote", "add", "origin", "https://github.com/owner/product.git")
+            git(clone, "remote", "set-url", "origin", "https://github.com/owner/product.git")
+            expected = git(root / "worker", "rev-parse", "HEAD")
+            meta = {**self.meta, "worktree_key": "worker", "branch": "feature/worker"}
+            checkpoint = argparse.Namespace(task="AR-0001", owner="worker", expected_revision=4)
+            with (
+                patch.object(h, "invocation_worktree", return_value=None),
+                patch.object(h, "locate", return_value=(root / "task", meta, "")),
+                patch.object(
+                    h,
+                    "config",
+                    return_value={"projects_root": str(root), "product_worktree": "product"},
+                ),
+                patch.object(
+                    h, "project_binding", return_value={"product_repository": "owner/product"}
+                ),
+                patch.object(h, "mutate"),
+            ):
+                h.cmd_checkpoint(checkpoint)
+                self.assertEqual(expected, checkpoint.source_commit)
+                replacement = argparse.Namespace(
+                    **{**vars(self.args), "branch": "feature/clone", "worktree_key": "clone"}
+                )
+                h.apply_recover_worktree_binding(
+                    replacement, {**self.meta, "checkpoint_commit": checkpoint.source_commit}, []
+                )
+                (root / "worker" / ".git").rename(root / "worker" / ".git.original")
+                git(root / "worker", "init", "-qb", "feature/worker")
+                with self.assertRaisesRegex(RuntimeError, "registered product worktree"):
+                    h.cmd_checkpoint(checkpoint)
 
     def test_replacement_accepts_only_independent_clone_of_configured_product(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

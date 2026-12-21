@@ -89,6 +89,72 @@ def require_checkpoint_ancestry(
         raise RuntimeError("replacement clone must descend from the durable task checkpoint commit")
 
 
+def require_registered_worktree(runtime: Any, product: Path, target: Path, checkout: Path) -> None:
+    """Verify the checkout and registry both point to the same linked worktree."""
+    root = git(runtime, checkout, "rev-parse", "--show-toplevel", check=False)
+    common = git(runtime, checkout, "rev-parse", "--git-common-dir", check=False)
+    actual = git(runtime, checkout, "rev-parse", "--absolute-git-dir", check=False)
+    product_common = git(runtime, product, "rev-parse", "--git-common-dir", check=False)
+    if any(item.returncode != 0 for item in (root, common, actual, product_common)):
+        raise RuntimeError("registered product worktree has invalid Git metadata")
+
+    def absolute(base: Path, value: str) -> Path:
+        path = Path(value.strip())
+        return (path if path.is_absolute() else base / path).resolve()
+
+    expected_common = absolute(product, product_common.stdout)
+    actual_git = absolute(target, actual.stdout)
+    try:
+        backlink = (actual_git / "gitdir").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError) as error:
+        raise RuntimeError("registered product worktree has invalid Git metadata") from error
+    if (
+        absolute(checkout, root.stdout) != target.resolve()
+        or absolute(checkout, common.stdout) != expected_common
+        or actual_git.parent != expected_common / "worktrees"
+        or absolute(actual_git, backlink) != (target / ".git").resolve()
+    ):
+        raise RuntimeError("registered product worktree Git metadata does not match product")
+
+
+def require_checkpoint_binding(args: Any, meta: dict[str, Any]) -> None:
+    binding = getattr(args, "checkpoint_binding", None)
+    if binding is not None and binding != (meta.get("worktree_key"), meta.get("branch")):
+        raise RuntimeError("checkpoint worktree binding changed during capture")
+
+
+def checkpoint_source(runtime: Any, args: Any) -> str:
+    """Capture the bound product HEAD when checkpointing from the state checkout."""
+    _, meta, _ = runtime.locate(args.task)
+    args.checkpoint_binding = (meta.get("worktree_key"), meta.get("branch"))
+    if not meta.get("worktree_key"):
+        return str(
+            runtime.run(["git", "-C", str(runtime.ROOT), "rev-parse", "HEAD"]).stdout.strip()
+        )
+    settings = runtime.config()
+    root = Path(str(settings["projects_root"]))
+    product = root / str(settings["product_worktree"])
+    target = root / str(meta["worktree_key"])
+    branch = str(meta.get("branch") or "")
+    if not runtime.valid_binding_branch(branch):
+        raise RuntimeError("checkpoint requires the bound product branch")
+    listed = git(runtime, product, "worktree", "list", "--porcelain")
+    matches = [
+        (path.resolve(), found)
+        for path, _head, found in runtime.parse_worktree_listing(listed.stdout)
+    ]
+    if (target.resolve(), branch) not in matches:
+        raise RuntimeError("checkpoint from state requires a registered product worktree")
+    with runtime.change_drift.bound_worktree(
+        meta, root, str(settings["product_worktree"])
+    ) as checkout:
+        require_registered_worktree(runtime, product, target, checkout)
+        actual = git(runtime, checkout, "symbolic-ref", "--short", "-q", "HEAD")
+        if actual.stdout.strip() != branch:
+            raise RuntimeError("checkpoint worktree branch does not match task")
+        return str(git(runtime, checkout, "rev-parse", "HEAD").stdout.strip())
+
+
 def require_product_worktree(runtime: Any, args: Any, meta: dict[str, Any]) -> None:
     """Require the exact direct child to be a product checkout on the branch."""
     settings = runtime.config()
@@ -107,6 +173,7 @@ def require_product_worktree(runtime: Any, args: Any, meta: dict[str, Any]) -> N
         if matches:
             if len(matches) != 1 or matches[0][1] != args.branch:
                 raise RuntimeError("replacement product worktree is not on the requested branch")
+            require_registered_worktree(runtime, product, target, descriptor)
         else:
             dot_git = descriptor / ".git"
             root = git(runtime, descriptor, "rev-parse", "--show-toplevel", check=False)
