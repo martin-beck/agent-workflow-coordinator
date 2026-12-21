@@ -42,6 +42,7 @@ authoritative revision, task status and owner unchanged.
 | `heartbeat` | `in_progress` | current owner, positive lease | lease renewed |
 | `update` | `in_progress` | current owner, exact revision | active fields updated |
 | `accept` | `in_progress`, referenced spec | current owner, exact revision, valid evidence metadata | spec acceptance recorded; lifecycle status unchanged |
+| `repair-legacy-acceptance` | `done`, unowned, no live execution, zero-digest legacy pass | exact revision and prior acceptance digest, verified local evidence and reason | legacy acceptance replaced and prior record retained |
 | `bind-envelope` | `in_progress`, referenced spec | current owner, exact revision, immutable matching envelope | envelope reference, revision, and digest recorded |
 | `recover-worktree-binding` | `open`, unowned, no lease or outstanding execution | exact revision and old identity; optional valid non-conflicting replacement | old and new identity retained in task history |
 | `release` | `in_progress` | current owner | chosen non-active state, owner and lease cleared |
@@ -54,6 +55,10 @@ extensions, not actions represented by the existing bounded TLA+ lifecycle
 model. SQLite commits the corrected task and associated event notes in one
 transaction; generated projections can be reconstructed after a crash. This
 does not establish secure erasure of prior storage or backups.
+
+Legacy acceptance repair is modeled only as an unowned done-task, exact-revision
+transition preserving lifecycle state. Prior-record matching, bounded audit and
+artifact-byte verification are implementation-tested and are not modeled.
 
 `HandoffctlDependencies` models revision-fenced edits by two competing writers
 on a two-task graph, including inactive-task admission, no-op rejection and
