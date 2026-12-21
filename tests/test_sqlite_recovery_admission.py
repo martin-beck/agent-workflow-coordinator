@@ -15,6 +15,7 @@ from tools.sqlite_recovery_admission import (
     RecoveryAdmissionError,
     admit_recovery_pair,
     backup_control,
+    restore_pair,
 )
 
 
@@ -105,6 +106,43 @@ class RecoveryAdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryAdmissionError, "binding does not match"):
             backup_control(self.control, destination, "foreign")
         self.assertFalse(destination.exists())
+
+    def test_isolated_restore_preserves_bytes_and_provisions_new_fences(self) -> None:
+        import json
+
+        bundle = self.root / "bundle"
+        bundle.mkdir()
+        (bundle / "authority.sqlite3").write_bytes(self.authority.read_bytes())
+        (bundle / "control.sqlite3").write_bytes(self.control.read_bytes())
+        (bundle / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "project_id": "project",
+                    "authority": {},
+                    "control_sha256": hashlib.sha256(self.control.read_bytes()).hexdigest(),
+                }
+            )
+        )
+        destination = self.root / "recovered"
+        with (
+            patch("tools.sqlite_recovery_admission.verify_backup"),
+            patch(
+                "tools.sqlite_recovery_admission.SQLiteBarrierSessionStore.observe_connection"
+            ) as observe,
+        ):
+            observe.return_value.status = "released"
+            restore_pair(bundle, destination, self.binding)
+            with self.assertRaisesRegex(RecoveryAdmissionError, "already exists"):
+                restore_pair(bundle, destination, self.binding)
+        self.assertEqual(
+            self.authority.read_bytes(), (destination / "coordinator.sqlite3").read_bytes()
+        )
+        self.assertEqual(
+            self.control.read_bytes(), (destination / "coordinator.control.sqlite3").read_bytes()
+        )
+        self.assertTrue((destination / "coordinator.authority-marker.json").is_file())
+        self.assertTrue((destination / "coordinator.control-binding.json").is_file())
 
 
 if __name__ == "__main__":
