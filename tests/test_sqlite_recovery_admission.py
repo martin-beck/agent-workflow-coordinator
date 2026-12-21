@@ -228,6 +228,52 @@ class RecoveryAdmissionTests(unittest.TestCase):
         self.assertEqual(1, len(staging))
         self.assertTrue((staging[0] / ".recovery-incomplete").is_file())
 
+    def test_completion_is_synced_before_publication(self) -> None:
+        bundle = self.root / "publication-bundle"
+        bundle.mkdir()
+        (bundle / "authority.sqlite3").write_bytes(self.authority.read_bytes())
+        (bundle / "control.sqlite3").write_bytes(self.control.read_bytes())
+        (bundle / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "project_id": "project",
+                    "authority": {},
+                    "control_sha256": hashlib.sha256(self.control.read_bytes()).hexdigest(),
+                }
+            )
+        )
+        destination = self.root / "publication-target"
+        real_sync = os.fsync
+        synced: list[tuple[int, int]] = []
+
+        def capture_sync(fd: int) -> None:
+            info = os.fstat(fd)
+            synced.append((info.st_dev, info.st_ino))
+            real_sync(fd)
+
+        def check_publication(_parent: int, staging: str, _target: str) -> None:
+            staged = self.root / staging
+            info = staged.stat()
+            self.assertFalse((staged / ".recovery-incomplete").exists())
+            self.assertIn((info.st_dev, info.st_ino), synced)
+            raise OSError("stop before publication")
+
+        with (
+            patch("tools.sqlite_recovery_admission.verify_backup"),
+            patch(
+                "tools.sqlite_recovery_admission.SQLiteBarrierSessionStore.observe_connection"
+            ) as observe,
+            patch("tools.sqlite_recovery_admission.os.fsync", side_effect=capture_sync),
+            patch(
+                "tools.sqlite_recovery_admission._publish_directory", side_effect=check_publication
+            ),
+            self.assertRaisesRegex(OSError, "stop before publication"),
+        ):
+            observe.return_value.status = "released"
+            restore_pair(bundle, destination, self.binding)
+        self.assertFalse(destination.exists())
+
     def test_publication_never_replaces_existing_directory(self) -> None:
         staging = self.root / "stage"
         staging.mkdir()

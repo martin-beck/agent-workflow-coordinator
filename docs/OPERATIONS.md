@@ -203,9 +203,14 @@ runtime. Revalidate claims and worktree bindings before enabling workers. Never 
 recovered authorities concurrently: local filesystem locks cannot fence another host or copy.
 
 Restore requires a Linux filesystem supporting atomic no-replacement directory rename. It will not
-replace an existing runtime. A failure may leave a private `.recovery-*` staging directory or a
-runtime bearing `.recovery-incomplete`; preserve these for diagnosis and do not remove the marker to
-force activation. Database and manifest digests do not authenticate backup provenance.
+replace an existing runtime. The completed staging directory is synchronized before publication;
+a failure may leave a private `.recovery-*` staging directory. A directory synchronization failure
+after publication makes the publication outcome ambiguous: preserve both the checkout and backup,
+stop all users, and inspect the runtime before any activation. Never remove an incomplete marker to
+force activation. Database and manifest digests do not authenticate backup provenance. The state
+checkout, backup and their parent directories must be private to trusted operators and must not be
+renamed or modified concurrently during recovery; protection against hostile same-user pathname
+replacement is not provided.
 
 Keep the project binding and backend selector with backups. Do not copy only the main database file
 while writers are active. Doctor includes SQLite integrity checks after restoration.

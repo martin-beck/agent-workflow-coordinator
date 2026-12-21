@@ -339,9 +339,11 @@ def restore_pair(bundle: Path, destination: Path, binding: dict[str, Any]) -> No
             descriptor_status.st_ino,
         ):
             raise RecoveryAdmissionError("restore staging directory changed before publication")
-        _publish_directory(parent, staging.name, destination.name)
+        # Completion is persisted before publication: an absent marker after a
+        # crash can only name a fully synced staging directory.
         os.unlink(".recovery-incomplete", dir_fd=directory)
         os.fsync(directory)
+        _publish_directory(parent, staging.name, destination.name)
     finally:
         os.close(directory)
         os.close(parent)
