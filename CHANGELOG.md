@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.19 - 2026-12-21
+
+- Recover complete stale worktree and branch bindings through an audited,
+  revision-fenced transition, preserving execution and checkpoint continuity.
+- Repair privacy-unsafe legacy task history through bounded, audited recovery
+  while rejecting ambiguous or unsafe history changes.
+
 ## 0.7.18 - 2026-12-19
 
 - Fix SQLite issue-series creation with a provisioned barrier by reusing the
