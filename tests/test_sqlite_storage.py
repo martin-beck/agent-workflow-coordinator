@@ -2246,6 +2246,9 @@ class SQLiteStorageTest(unittest.TestCase):
 
                 for directory in (self.root, product):
                     git(directory, "init", "-q")
+                    git(directory, "config", "user.name", "Test")
+                    git(directory, "config", "user.email", "test@example.invalid")
+                    git(directory, "config", "commit.gpgsign", "false")
                     git(
                         directory,
                         "-c",
@@ -2288,7 +2291,6 @@ class SQLiteStorageTest(unittest.TestCase):
                         "config",
                         return_value={"projects_root": str(root), "product_worktree": "product"},
                     ),
-                    patch.object(CORE, "commit", return_value=True),
                 ):
                     CORE.cmd_checkpoint(args)
                 _, saved, body = CORE.locate("AR-0001")
@@ -2298,6 +2300,17 @@ class SQLiteStorageTest(unittest.TestCase):
                 self.assertEqual(
                     product_head, CORE.load_checkpoints(self.root, "AR-0001")[-1]["source_commit"]
                 )
+                if backend == "git":
+                    committed_task = git(self.root, "show", "HEAD:tasks/AR-0001-test.md")
+                    committed_checkpoint = git(self.root, "show", "HEAD:checkpoints/AR-0001.jsonl")
+                    committed_meta = json.loads(committed_task.split("---\n", 2)[1])
+                    self.assertEqual(product_head, committed_meta["checkpoint_commit"])
+                    self.assertEqual(product_head, committed_meta["product_history_anchor"])
+                    self.assertIn(f"Migrated legacy state checkpoint {legacy}.", committed_task)
+                    self.assertEqual(
+                        product_head, json.loads(committed_checkpoint)["source_commit"]
+                    )
+                    self.assertNotEqual(legacy, git(self.root, "rev-parse", "HEAD"))
 
     def test_sqlite_session_record_reader_rejects_corrupt_rows(self) -> None:
         self.configure_core(backend="sqlite")
