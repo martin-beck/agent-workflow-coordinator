@@ -133,29 +133,23 @@ def checkpoint_source(runtime: Any, args: Any) -> str:
         )
     settings = runtime.config()
     root = Path(str(settings["projects_root"]))
-    product = root / str(settings["product_worktree"])
-    target = root / str(meta["worktree_key"])
     branch = str(meta.get("branch") or "")
     if not runtime.valid_binding_branch(branch):
         raise RuntimeError("checkpoint requires the bound product branch")
-    listed = git(runtime, product, "worktree", "list", "--porcelain")
-    matches = [
-        (path.resolve(), found)
-        for path, _head, found in runtime.parse_worktree_listing(listed.stdout)
-    ]
-    if (target.resolve(), branch) not in matches:
-        raise RuntimeError("checkpoint from state requires a registered product worktree")
+    binding = SimpleNamespace(branch=branch, worktree_key=str(meta["worktree_key"]))
     with runtime.change_drift.bound_worktree(
         meta, root, str(settings["product_worktree"])
     ) as checkout:
-        require_registered_worktree(runtime, product, target, checkout)
+        require_product_worktree(runtime, binding, meta, checkout=checkout)
         actual = git(runtime, checkout, "symbolic-ref", "--short", "-q", "HEAD")
         if actual.stdout.strip() != branch:
             raise RuntimeError("checkpoint worktree branch does not match task")
         return str(git(runtime, checkout, "rev-parse", "HEAD").stdout.strip())
 
 
-def require_product_worktree(runtime: Any, args: Any, meta: dict[str, Any]) -> None:
+def require_product_worktree(
+    runtime: Any, args: Any, meta: dict[str, Any], *, checkout: Path | None = None
+) -> None:
     """Require the exact direct child to be a product checkout on the branch."""
     settings = runtime.config()
     projects_root = Path(str(settings["projects_root"]))
@@ -163,7 +157,10 @@ def require_product_worktree(runtime: Any, args: Any, meta: dict[str, Any]) -> N
     target = projects_root / args.worktree_key
     with runtime.change_drift.bound_worktree(
         {"worktree_key": args.worktree_key}, projects_root, str(settings["product_worktree"])
-    ) as descriptor:
+    ) as bound:
+        descriptor = checkout if checkout is not None else bound
+        if descriptor.resolve() != bound.resolve():
+            raise RuntimeError("bound product worktree changed during validation")
         listed = git(runtime, product, "worktree", "list", "--porcelain")
         matches = [
             (path, branch)

@@ -371,6 +371,46 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                 h.apply_recover_worktree_binding(
                     replacement, {**self.meta, "checkpoint_commit": checkpoint.source_commit}, []
                 )
+                # The bound independent clone remains checkpointable from state.
+                meta.update(
+                    worktree_key="clone", branch="feature/clone", checkpoint_commit=expected
+                )
+                git(
+                    clone,
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "clone progress",
+                )
+                h.cmd_checkpoint(checkpoint)
+                self.assertEqual(git(clone, "rev-parse", "HEAD"), checkpoint.source_commit)
+                git(clone, "remote", "set-url", "origin", "https://github.com/owner/foreign.git")
+                with self.assertRaisesRegex(RuntimeError, "configured product origin"):
+                    h.cmd_checkpoint(checkpoint)
+                git(clone, "remote", "set-url", "origin", "https://github.com/owner/product.git")
+                unrelated = root / "unrelated-checkpoint"
+                unrelated.mkdir()
+                git(unrelated, "init", "-qb", "feature/impostor")
+                git(
+                    unrelated,
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "foreign history",
+                )
+                git(unrelated, "remote", "add", "origin", "https://github.com/owner/product.git")
+                meta.update(worktree_key="unrelated-checkpoint", branch="feature/impostor")
+                with self.assertRaisesRegex(RuntimeError, "descend from"):
+                    h.cmd_checkpoint(checkpoint)
+                meta.update(worktree_key="worker", branch="feature/worker")
                 (root / "worker" / ".git").rename(root / "worker" / ".git.original")
                 git(root / "worker", "init", "-qb", "feature/worker")
                 with self.assertRaisesRegex(RuntimeError, "registered product worktree"):

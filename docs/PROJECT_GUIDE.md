@@ -45,10 +45,10 @@ rewrites the coordinator source, Git history, and binding files.
   artifact references, a body digest and the signed source commit; raw command output is never
   retained. Create one with `tools/handoffctl checkpoint AR-#### --owner OWNER
   --expected-revision REV`. When invoked from the state directory for a task with a
-  bound worktree, the checkpoint captures the registered product worktree HEAD;
-  invoking from an independent product clone captures that clone HEAD instead.
-  A missing or mismatched registered worktree must be repaired before checkpointing
-  from the state directory.
+  bound worktree, the checkpoint captures its product HEAD after validating the
+  registered worktree or independent clone identity and branch. Independent
+  clones must descend from the durable product checkpoint. A missing or mismatched
+  worktree must be repaired before checkpointing from the state directory.
 - `rollbacks/operations.jsonl`: bounded rollback journal. Planned, restore-started, completed and
   ambiguous states are durable; an ambiguous operation must be reconciled before retrying.
 - `directives/records.jsonl`: bounded board-directive journal. Each revision carries its authority,
