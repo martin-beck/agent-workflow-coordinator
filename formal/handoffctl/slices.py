@@ -11,6 +11,7 @@ from pathlib import Path
 OPERATIONS = (
     "promote",
     "edit-dependencies",
+    "repair-legacy-acceptance",
     "resume",
     "unblock",
     "pause",

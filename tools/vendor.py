@@ -114,6 +114,8 @@ SOURCE_FILES: tuple[tuple[str, str], ...] = (
     ("tests/test_handoffctl.py", "tests/test_handoffctl.py"),
     ("tests/test_dependency_edit.py", "tests/test_dependency_edit.py"),
     ("tools/dependency_edit.py", "tools/dependency_edit.py"),
+    ("tools/legacy_acceptance_repair.py", "tools/legacy_acceptance_repair.py"),
+    ("tests/test_legacy_acceptance_repair.py", "tests/test_legacy_acceptance_repair.py"),
     ("tests/test_handoffctl_retry_recovery.py", "tests/test_handoffctl_retry_recovery.py"),
     ("tests/test_assumption_revalidation.py", "tests/test_assumption_revalidation.py"),
     ("tests/test_resume_card.py", "tests/test_resume_card.py"),

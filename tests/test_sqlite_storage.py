@@ -251,6 +251,16 @@ def sqlite_dependency_edit_worker(start: Any, outcomes: Any) -> None:
         outcomes.put(("accepted", "edited"))
 
 
+def sqlite_acceptance_repair_worker(start: Any, args: Any, outcomes: Any) -> None:
+    start.wait(5)
+    try:
+        CORE.mutate(args, "repair-legacy-acceptance")
+    except RuntimeError as error:
+        outcomes.put(("rejected", str(error)))
+    else:
+        outcomes.put(("accepted", "repaired"))
+
+
 def sqlite_graph_edit_worker(start: Any, task_id: str, dependency: str, outcomes: Any) -> None:
     start.wait(5)
     args = argparse.Namespace(
@@ -279,6 +289,81 @@ def binding_recovery_args(**changes: object) -> argparse.Namespace:
 
 
 class SQLiteStorageTest(unittest.TestCase):
+    def test_legacy_acceptance_repair_race_has_one_winner(self) -> None:
+        self.configure_core(backend="sqlite")
+        old = {
+            "status": "pass",
+            "match": "best_effort",
+            "evidence_class": "contract-test",
+            "evidence_ref": "https://example.invalid/evidence",
+            "evidence_digest": "sha256:" + "0" * 64,
+        }
+        backend = self.create([task("AR-0001", status="done", spec_acceptance=old)])
+        CORE.export_sqlite_projections()
+        proof = self.root / "proof.txt"
+        proof.write_bytes(b"reviewed evidence\n")
+        args = argparse.Namespace(
+            task="AR-0001",
+            expected_revision=1,
+            old_acceptance_digest=CORE.lar.canonical_digest(old),
+            evidence_class="contract-test",
+            evidence_ref="proof.txt",
+            evidence_digest="sha256:" + hashlib.sha256(proof.read_bytes()).hexdigest(),
+            reason="Replace placeholder evidence",
+        )
+        context = multiprocessing.get_context("fork")
+        start = context.Event()
+        outcomes: Any = context.Queue()
+        workers = [
+            context.Process(target=sqlite_acceptance_repair_worker, args=(start, args, outcomes))
+            for _ in range(2)
+        ]
+        for worker in workers:
+            worker.start()
+        start.set()
+        self.assertEqual(
+            ["accepted", "rejected"], sorted(outcomes.get(timeout=10)[0] for _ in workers)
+        )
+        for worker in workers:
+            worker.join(10)
+            self.assertEqual(0, worker.exitcode)
+        self.assertEqual(2, backend.load_tasks()[0][1]["task_revision"])
+
+    def test_legacy_acceptance_repair_is_atomic_and_recoverable(self) -> None:
+        self.configure_core(backend="sqlite")
+        old = {
+            "status": "pass",
+            "match": "best_effort",
+            "evidence_class": "contract-test",
+            "evidence_ref": "https://example.invalid/evidence",
+            "evidence_digest": "sha256:" + "0" * 64,
+        }
+        backend = self.create([task("AR-0001", status="done", spec_acceptance=old)])
+        CORE.export_sqlite_projections()
+        proof = self.root / "proof.txt"
+        proof.write_bytes(b"reviewed evidence\n")
+        args = argparse.Namespace(
+            task="AR-0001",
+            expected_revision=1,
+            old_acceptance_digest=CORE.lar.canonical_digest(old),
+            evidence_class="contract-test",
+            evidence_ref="proof.txt",
+            evidence_digest="sha256:" + hashlib.sha256(proof.read_bytes()).hexdigest(),
+            reason="Replace placeholder evidence",
+        )
+        with (
+            patch.object(CORE, "export_sqlite_projections", side_effect=OSError("injected")),
+            self.assertRaisesRegex(Exception, "SQLITE_COMMITTED_EXPORT_FAILED"),
+        ):
+            CORE.mutate(args, "repair-legacy-acceptance")
+        updated = backend.load_tasks()[0][1]
+        self.assertEqual(2, updated["task_revision"])
+        self.assertEqual(old, updated["legacy_acceptance_repairs"][0]["prior"])
+        CORE.export_sqlite_projections()
+        self.assertIn(args.evidence_digest, (self.tasks / "AR-0001-test.md").read_text())
+        with self.assertRaisesRegex(RuntimeError, "stale"):
+            CORE.mutate(args, "repair-legacy-acceptance")
+
     def test_dependency_edit_sqlite_cross_node_cycle_race(self) -> None:
         self.configure_core(backend="sqlite")
         backend = self.create([task("AR-0001"), task("AR-0002")])
