@@ -2224,6 +2224,81 @@ class SQLiteStorageTest(unittest.TestCase):
             CORE.cmd_snapshot("AR-0001")
         connection.close()
 
+    def test_legacy_checkpoint_migration_persists_audit_and_product_anchor(self) -> None:
+        for backend in ("git", "sqlite"):
+            with self.subTest(backend=backend), TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.root = root / "state"
+                self.root.mkdir()
+                self.tasks = self.root / "tasks"
+                self.tasks.mkdir()
+                self.database = self.root / ".runtime/coordinator.sqlite3"
+                product = root / "product"
+                product.mkdir()
+
+                def git(directory: Path, *arguments: str) -> str:
+                    return subprocess.run(  # noqa: S603
+                        ["/usr/bin/git", "-C", str(directory), *arguments],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout.strip()
+
+                for directory in (self.root, product):
+                    git(directory, "init", "-q")
+                    git(
+                        directory,
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.invalid",
+                        "commit",
+                        "--allow-empty",
+                        "-qm",
+                        directory.name,
+                    )
+                legacy = git(self.root, "rev-parse", "HEAD")
+                product_head = git(product, "rev-parse", "HEAD")
+                git(product, "worktree", "add", "-qb", "feature/worker", str(root / "worker"))
+                self.configure_core(backend=backend)
+                fixture = task(
+                    "AR-0001",
+                    status="in_progress",
+                    owner="worker",
+                    claim_expires="2099-01-01T00:00:00+00:00",
+                    worktree_key="worker",
+                    branch="feature/worker",
+                    checkpoint_commit=legacy,
+                )
+                if backend == "sqlite":
+                    self.create([fixture])
+                else:
+                    CORE.write_task(self.tasks / fixture[0], fixture[1], fixture[2])
+                args = argparse.Namespace(
+                    task="AR-0001",
+                    owner="worker",
+                    expected_revision=1,
+                    migrate_legacy_state_checkpoint=legacy,
+                )
+                with (
+                    patch.dict("sys.modules", {CORE.__name__: CORE}),
+                    patch.object(CORE, "invocation_worktree", return_value=None),
+                    patch.object(
+                        CORE,
+                        "config",
+                        return_value={"projects_root": str(root), "product_worktree": "product"},
+                    ),
+                    patch.object(CORE, "commit", return_value=True),
+                ):
+                    CORE.cmd_checkpoint(args)
+                _, saved, body = CORE.locate("AR-0001")
+                self.assertEqual(product_head, saved["checkpoint_commit"])
+                self.assertEqual(product_head, saved["product_history_anchor"])
+                self.assertIn(f"Migrated legacy state checkpoint {legacy}.", body)
+                self.assertEqual(
+                    product_head, CORE.load_checkpoints(self.root, "AR-0001")[-1]["source_commit"]
+                )
+
     def test_sqlite_session_record_reader_rejects_corrupt_rows(self) -> None:
         self.configure_core(backend="sqlite")
         self.create()
