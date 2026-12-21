@@ -17,6 +17,7 @@ from tools.task_spec import DEFAULT_EVIDENCE_POLICY, EVIDENCE_REF, done_admissio
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _ZERO = "sha256:" + "0" * 64
+_MAX_EVIDENCE = 32768
 
 
 def short_title_errors(path: Path, task_id: str, value: object, privacy: Any) -> list[str]:
@@ -56,7 +57,7 @@ def canonical_digest(value: Any) -> str:
     return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
 
 
-def artifact_digest(root: Path, reference: str) -> str | None:
+def artifact_bytes(root: Path, reference: str) -> bytes | None:
     """Read a bounded regular artifact through no-follow directory descriptors."""
     path = Path(reference)
     if (
@@ -75,12 +76,12 @@ def artifact_digest(root: Path, reference: str) -> str | None:
         fd = os.open(path.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current)
         descriptors.append(fd)
         before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode) or before.st_size > 4 * 1024 * 1024:
+        if not stat.S_ISREG(before.st_mode) or before.st_size > _MAX_EVIDENCE:
             return None
         data = bytearray()
         while chunk := os.read(fd, 65536):
             data.extend(chunk)
-            if len(data) > 4 * 1024 * 1024:
+            if len(data) > _MAX_EVIDENCE:
                 return None
         after = os.fstat(fd)
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
@@ -89,12 +90,60 @@ def artifact_digest(root: Path, reference: str) -> str | None:
             after.st_ctime_ns,
         ):
             return None
-        return "sha256:" + hashlib.sha256(data).hexdigest()
+        return bytes(data)
     except (OSError, ValueError, IndexError):
         return None
     finally:
         for fd in reversed(descriptors):
             os.close(fd)
+
+
+def history_errors(meta: dict[str, Any]) -> list[str]:
+    history = meta.get("legacy_acceptance_repairs")
+    if history is None:
+        return []
+    if not isinstance(history, list) or not 1 <= len(history) <= 16:
+        return ["legacy acceptance repair history is invalid"]
+    for row in history:
+        if not isinstance(row, dict) or set(row) != {"prior", "prior_digest", "reason", "evidence"}:
+            return ["legacy acceptance repair history is malformed"]
+        prior, reason, evidence = row["prior"], row["reason"], row["evidence"]
+        legacy_fields = {"status", "evidence_class", "evidence_ref", "evidence_digest"}
+        if (
+            not isinstance(prior, dict)
+            or set(prior)
+            not in (legacy_fields | {"match"}, legacy_fields | {"spec_ref", "spec_revision"})
+            or ("match" in prior and prior["match"] != "best_effort")
+            or not isinstance(prior.get("evidence_class"), str)
+            or not 1 <= len(prior["evidence_class"]) <= 128
+            or not isinstance(prior.get("evidence_ref"), str)
+            or not 1 <= len(prior["evidence_ref"]) <= 1024
+            or (
+                "spec_ref" in prior
+                and (
+                    not isinstance(prior["spec_ref"], str)
+                    or not 1 <= len(prior["spec_ref"]) <= 1024
+                    or type(prior["spec_revision"]) is not int
+                    or prior["spec_revision"] < 1
+                )
+            )
+            or canonical_digest(prior) != row["prior_digest"]
+            or prior.get("status") != "pass"
+            or prior.get("evidence_digest") != _ZERO
+            or not isinstance(reason, str)
+            or not reason.strip()
+            or len(reason) > 512
+            or any(ord(char) < 32 or ord(char) == 127 for char in reason)
+            or not isinstance(evidence, str)
+            or len(evidence.encode("utf-8")) > _MAX_EVIDENCE
+        ):
+            return ["legacy acceptance repair history is invalid"]
+    acceptance = meta.get("spec_acceptance")
+    if not isinstance(acceptance, dict) or acceptance.get("evidence_digest") != (
+        "sha256:" + hashlib.sha256(history[-1]["evidence"].encode("utf-8")).hexdigest()
+    ):
+        return ["legacy acceptance repair evidence does not match acceptance"]
+    return []
 
 
 def repair(  # noqa: C901
@@ -106,6 +155,8 @@ def repair(  # noqa: C901
         raise RuntimeError("legacy acceptance repair requires a done, unowned task")
     core["require_no_execution_reservation"](meta)
     core["retry_circuit"].require_no_live_reservation(meta, core["now"]())
+    if errors := history_errors(meta):
+        raise RuntimeError("; ".join(errors))
     if "evidence_ledger" in meta:
         raise RuntimeError("predicate-ledger acceptance requires its dedicated repair")
     old = meta.get("spec_acceptance")
@@ -119,8 +170,13 @@ def repair(  # noqa: C901
     digest = str(args.evidence_digest)
     if not _DIGEST.fullmatch(digest) or digest == _ZERO:
         raise RuntimeError("replacement evidence digest is invalid or a placeholder")
-    if artifact_digest(core["ROOT"], args.evidence_ref) != digest:
+    evidence = artifact_bytes(core["ROOT"], args.evidence_ref)
+    if evidence is None or "sha256:" + hashlib.sha256(evidence).hexdigest() != digest:
         raise RuntimeError("replacement evidence is unavailable or digest does not match")
+    try:
+        evidence_text = evidence.decode("utf-8")
+    except UnicodeDecodeError as decode_error:
+        raise RuntimeError("replacement evidence must be UTF-8 text") from decode_error
     if args.evidence_class not in (policy or DEFAULT_EVIDENCE_POLICY).classes:
         raise RuntimeError("replacement evidence class is unknown")
     replacement = dict(
@@ -137,7 +193,12 @@ def repair(  # noqa: C901
         raise RuntimeError("legacy acceptance repair history is invalid or full")
     meta["legacy_acceptance_repairs"] = [
         *history,
-        {"prior": old, "reason": reason, "prior_digest": args.old_acceptance_digest},
+        {
+            "prior": old,
+            "reason": reason,
+            "prior_digest": args.old_acceptance_digest,
+            "evidence": evidence_text,
+        },
     ]
     meta["spec_acceptance"] = replacement
     return "Legacy acceptance repaired; previous acceptance retained. Reason: " + reason

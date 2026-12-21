@@ -1540,6 +1540,7 @@ def basic_task_errors(
         *field_errors(path, meta),
         *value_errors(path, meta),
         *reference_errors(path, meta),
+        *lar.history_errors(meta),
         *mutation_admission.task_errors(ROOT, meta, policy, include_ledger=include_ledger),
     ]
 

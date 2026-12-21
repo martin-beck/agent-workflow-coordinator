@@ -110,8 +110,11 @@ REV --old-acceptance-digest DIGEST --evidence-class CLASS --evidence-ref PATH
 --evidence-digest DIGEST --reason REASON` replaces only that placeholder. The
 old digest is SHA-256 of the UTF-8 JSON object encoded with sorted keys, compact
 separators and ASCII escaping, prefixed with `sha256:`. The replacement must be
-a bounded local regular file beneath the state repository, with no symlink in
-its path and bytes matching the supplied nonzero SHA-256 digest. Inspect the
+a bounded local UTF-8 regular file beneath the state repository, with no symlink in
+its path and bytes matching the supplied nonzero SHA-256 digest. Its exact bytes
+are retained in the authoritative task record (up to 32 KiB), so later changes
+to the source path cannot change committed evidence. Evidence is subject to the
+normal public-state privacy checks. Inspect the
 evidence and task independently before invoking the command: matching bytes
 alone do not establish that the evidence proves the task was completed.
 The original acceptance and reason are retained in bounded task history; status

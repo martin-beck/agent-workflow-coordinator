@@ -5,12 +5,15 @@
 import argparse
 import copy
 import hashlib
+import json
 import multiprocessing
+from pathlib import Path
 from typing import Any
 from unittest import TestCase
 from unittest.mock import patch
 
 import test_handoffctl as fixture
+from jsonschema import Draft202012Validator
 
 from tools import legacy_acceptance_repair as repair
 
@@ -68,6 +71,10 @@ class LegacyAcceptanceRepairTests(TestCase):
         self.assertEqual(self.old, self.meta["legacy_acceptance_repairs"][0]["prior"])
         self.assertEqual(self.args.evidence_digest, self.meta["spec_acceptance"]["evidence_digest"])
         self.assertEqual("done", self.meta["status"])
+        schema = json.loads(
+            (Path(__file__).parents[1] / "schema/task-record.schema.json").read_text()
+        )
+        Draft202012Validator(schema).validate(self.meta)
         with self.assertRaises(RuntimeError):
             self.invoke()
 
@@ -112,6 +119,45 @@ class LegacyAcceptanceRepairTests(TestCase):
         (self.root / "link").symlink_to(self.root / "proof.txt")
         self.args.evidence_ref = "link"
         with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            self.invoke()
+
+    def test_committed_evidence_is_independent_of_source_replacement(self) -> None:
+        self.invoke()
+        (self.root / "proof.txt").write_text("replacement", encoding="utf-8")
+        self.assertEqual(
+            "reviewed evidence\n", self.meta["legacy_acceptance_repairs"][0]["evidence"]
+        )
+        self.assertEqual([], repair.history_errors(self.meta))
+        self.meta["legacy_acceptance_repairs"][0]["evidence"] = "tampered"
+        self.assertTrue(repair.history_errors(self.meta))
+
+    def test_malformed_history_is_rejected(self) -> None:
+        self.meta["legacy_acceptance_repairs"] = [{"prior": {}}]
+        with self.assertRaisesRegex(RuntimeError, "history"):
+            self.invoke()
+
+    def test_source_replaced_after_read_retains_verified_snapshot(self) -> None:
+        original = repair.artifact_bytes
+
+        def read_then_replace(root: Path, reference: str) -> bytes | None:
+            data = original(root, reference)
+            replacement = root / "replacement"
+            replacement.write_text("different evidence", encoding="utf-8")
+            replacement.replace(root / reference)
+            return data
+
+        with patch.object(repair, "artifact_bytes", side_effect=read_then_replace):
+            self.invoke()
+        self.assertEqual(
+            "reviewed evidence\n", self.meta["legacy_acceptance_repairs"][0]["evidence"]
+        )
+        self.assertEqual([], repair.history_errors(self.meta))
+
+    def test_malformed_prior_audit_cannot_be_retained(self) -> None:
+        self.meta["legacy_acceptance_repairs"] = [
+            {"prior": self.old, "prior_digest": ZERO, "reason": "old", "evidence": "invalid"}
+        ]
+        with self.assertRaisesRegex(RuntimeError, "history"):
             self.invoke()
 
     def test_git_mutation_records_prior_and_rejects_replay(self) -> None:
