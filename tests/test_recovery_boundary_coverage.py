@@ -90,9 +90,7 @@ class RecoveryBoundaryTests(unittest.TestCase):
             envelope._run_sandbox_helper()
         payload = {"command": ["bwrap"], "specification": {"root": str(self.root), "mounts": []}}
         with (
-            patch.object(
-                sys, "argv", ["helper", str(self.root), json.dumps(payload), "--"]
-            ),
+            patch.object(sys, "argv", ["helper", str(self.root), json.dumps(payload), "--"]),
             patch.object(shutil, "which", return_value=None),
             self.assertRaisesRegex(RuntimeError, "requires bubblewrap"),
         ):
@@ -141,9 +139,7 @@ class RecoveryBoundaryTests(unittest.TestCase):
                 [("project_id", "project"), ("schema_version", str(SCHEMA_VERSION))],
             )
             with (
-                patch.object(
-                    SQLiteBarrierSessionStore, "observe_connection", return_value=None
-                ),
+                patch.object(SQLiteBarrierSessionStore, "observe_connection", return_value=None),
                 self.assertRaisesRegex(recovery.RecoveryAdmissionError, "uniquely released"),
             ):
                 recovery._validate_control(connection, "project")
