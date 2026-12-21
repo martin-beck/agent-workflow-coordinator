@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 import argparse
+import os
 import subprocess
 import tempfile
 import unittest
@@ -281,6 +282,8 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                 return_value={"projects_root": str(root), "product_worktree": "product"},
             ):
                 h.apply_recover_worktree_binding(args, dict(self.meta), [])
+                with patch.dict(os.environ, {"GIT_DIR": str(product / ".git")}):
+                    h.apply_recover_worktree_binding(args, dict(self.meta), [])
                 with self.assertRaisesRegex(RuntimeError, "requested branch"):
                     h.apply_recover_worktree_binding(
                         argparse.Namespace(**{**vars(args), "branch": "feature/wrong"}),
@@ -379,6 +382,26 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                 )
                 git(impostor, "checkout", "-qb", "feature/impostor")
                 git(impostor, "remote", "add", "origin", "https://github.com/owner/product.git")
+                with (
+                    patch.dict(os.environ, {"GIT_DIR": str(product / ".git")}),
+                    self.assertRaises(RuntimeError),
+                ):
+                    h.apply_recover_worktree_binding(
+                        argparse.Namespace(
+                            **{
+                                **vars(args),
+                                "branch": "feature/impostor",
+                                "worktree_key": "impostor",
+                            }
+                        ),
+                        dict(meta),
+                        [],
+                    )
+                commondir = clone / ".git" / "commondir"
+                commondir.write_text(str(product / ".git") + "\n")
+                with self.assertRaisesRegex(RuntimeError, "configured product worktree or clone"):
+                    h.apply_recover_worktree_binding(args, dict(meta), [])
+                commondir.unlink()
                 with self.assertRaisesRegex(RuntimeError, "descend from"):
                     h.apply_recover_worktree_binding(
                         argparse.Namespace(

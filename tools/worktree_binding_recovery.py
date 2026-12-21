@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Audited recovery of inactive task worktree identities."""
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -38,9 +39,27 @@ def require_recoverable(runtime: Any, args: Any, meta: dict[str, Any]) -> None:
         raise RuntimeError("retained worktree identity does not match")
 
 
+def git(runtime: Any, repository: Path, *args: str, check: bool = True) -> Any:
+    """Run Git without inheriting repository or configuration overrides."""
+    unset = [item for name in os.environ if name.startswith("GIT_") for item in ("-u", name)]
+    return runtime.run(
+        [
+            "env",
+            *unset,
+            "GIT_GRAFT_FILE=/dev/null",
+            "git",
+            "--no-replace-objects",
+            "-C",
+            str(repository),
+            *args,
+        ],
+        check=check,
+    )
+
+
 def remote_identity(runtime: Any, repository: Path) -> tuple[str, str]:
     """Identify a remote by its host and repository, independently of SSH/HTTPS."""
-    result = runtime.run(["git", "-C", str(repository), "remote", "get-url", "origin"], check=False)
+    result = git(runtime, repository, "remote", "get-url", "origin", check=False)
     origin = result.stdout.strip()
     if result.returncode != 0:
         raise RuntimeError("replacement clone requires a configured product origin")
@@ -62,35 +81,10 @@ def require_checkpoint_ancestry(
     trusted = meta.get("checkpoint_commit")
     if not isinstance(trusted, str) or not runtime.re.fullmatch(r"[0-9a-f]{40}", trusted):
         raise RuntimeError("independent clone recovery requires a durable task checkpoint commit")
-    exists = runtime.run(
-        [
-            "git",
-            "--no-replace-objects",
-            "-C",
-            str(product),
-            "cat-file",
-            "-e",
-            f"{trusted}^{{commit}}",
-        ],
-        check=False,
-    )
+    exists = git(runtime, product, "cat-file", "-e", f"{trusted}^{{commit}}", check=False)
     if exists.returncode != 0:
         raise RuntimeError("task checkpoint commit is unavailable in the product checkout")
-    continuity = runtime.run(
-        [
-            "env",
-            "GIT_GRAFT_FILE=/dev/null",
-            "git",
-            "--no-replace-objects",
-            "-C",
-            str(clone),
-            "merge-base",
-            "--is-ancestor",
-            trusted,
-            "HEAD",
-        ],
-        check=False,
-    )
+    continuity = git(runtime, clone, "merge-base", "--is-ancestor", trusted, "HEAD", check=False)
     if continuity.returncode != 0:
         raise RuntimeError("replacement clone must descend from the durable task checkpoint commit")
 
@@ -104,7 +98,7 @@ def require_product_worktree(runtime: Any, args: Any, meta: dict[str, Any]) -> N
     with runtime.change_drift.bound_worktree(
         {"worktree_key": args.worktree_key}, projects_root, str(settings["product_worktree"])
     ) as descriptor:
-        listed = runtime.run(["git", "-C", str(product), "worktree", "list", "--porcelain"])
+        listed = git(runtime, product, "worktree", "list", "--porcelain")
         matches = [
             (path, branch)
             for path, _head, branch in runtime.parse_worktree_listing(listed.stdout)
@@ -115,14 +109,18 @@ def require_product_worktree(runtime: Any, args: Any, meta: dict[str, Any]) -> N
                 raise RuntimeError("replacement product worktree is not on the requested branch")
         else:
             dot_git = descriptor / ".git"
-            root = runtime.run(
-                ["git", "-C", str(descriptor), "rev-parse", "--show-toplevel"], check=False
-            )
+            root = git(runtime, descriptor, "rev-parse", "--show-toplevel", check=False)
+            common = git(runtime, descriptor, "rev-parse", "--git-common-dir", check=False)
+            common_path = Path(common.stdout.strip())
+            if not common_path.is_absolute():
+                common_path = descriptor / common_path
             if (
                 not dot_git.is_dir()
                 or dot_git.is_symlink()
                 or root.returncode != 0
                 or Path(root.stdout.strip()).resolve() != target.resolve()
+                or common.returncode != 0
+                or common_path.resolve() != dot_git.resolve()
             ):
                 raise RuntimeError("replacement must be a configured product worktree or clone")
             try:
@@ -136,10 +134,7 @@ def require_product_worktree(runtime: Any, args: Any, meta: dict[str, Any]) -> N
             if configured != replacement or configured[1] != expected:
                 raise RuntimeError("replacement clone does not match the configured product origin")
             require_checkpoint_ancestry(runtime, product, descriptor, meta)
-        actual = runtime.run(
-            ["git", "-C", str(descriptor), "symbolic-ref", "--short", "-q", "HEAD"],
-            check=False,
-        )
+        actual = git(runtime, descriptor, "symbolic-ref", "--short", "-q", "HEAD", check=False)
         if actual.returncode != 0 or actual.stdout.strip() != args.branch:
             raise RuntimeError("replacement worktree branch does not match the requested branch")
 
