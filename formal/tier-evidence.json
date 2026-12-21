@@ -10,7 +10,7 @@
     "pr-fast": {
       "exhaustive": false,
       "aggregate_budget_seconds": 300,
-      "models": ["HandoffctlFast", "HandoffctlReceiptsFast", "HandoffctlPublicationFast", "HandoffctlObservation", "OracleInteractionGates"],
+      "models": ["HandoffctlFast", "HandoffctlReceiptsFast", "HandoffctlPublicationFast", "HandoffctlObservation", "HandoffctlDependencies", "OracleInteractionGates"],
       "claims": "required bounded safety-only merge gate; no liveness, full formal evidence, or release attestation"
     },
     "pr-publication": {
@@ -21,6 +21,7 @@
         "HandoffctlLocks",
         "HandoffctlRun",
         "HandoffctlStorage",
+        "HandoffctlDependencies",
         "HandoffctlReceipts",
         "HandoffctlPublication",
         "HandoffctlObservation",
@@ -41,6 +42,7 @@
         "HandoffctlLocks",
         "HandoffctlRun",
         "HandoffctlStorage",
+        "HandoffctlDependencies",
         "HandoffctlReceipts",
         "HandoffctlPublication",
         "HandoffctlObservation",
@@ -49,6 +51,7 @@
         "HandoffctlRetryCircuit",
         "HandoffctlAutonomyLimits",
         "HandoffctlSlice-promote",
+        "HandoffctlSlice-edit-dependencies",
         "HandoffctlSlice-resume",
         "HandoffctlSlice-unblock",
         "HandoffctlSlice-pause",

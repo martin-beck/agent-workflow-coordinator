@@ -112,6 +112,8 @@ SOURCE_FILES: tuple[tuple[str, str], ...] = (
     ("tools/formal_receipt.py", "tools/formal_receipt.py"),
     ("tools/vendor.py", "tools/handoffctl_vendor.py"),
     ("tests/test_handoffctl.py", "tests/test_handoffctl.py"),
+    ("tests/test_dependency_edit.py", "tests/test_dependency_edit.py"),
+    ("tools/dependency_edit.py", "tools/dependency_edit.py"),
     ("tests/test_handoffctl_retry_recovery.py", "tests/test_handoffctl_retry_recovery.py"),
     ("tests/test_assumption_revalidation.py", "tests/test_assumption_revalidation.py"),
     ("tests/test_resume_card.py", "tests/test_resume_card.py"),
@@ -210,6 +212,14 @@ SOURCE_FILES: tuple[tuple[str, str], ...] = (
     ("formal/handoffctl/Handoffctl.tla", "formal/handoffctl/Handoffctl.tla"),
     ("formal/handoffctl/HandoffctlBinding.cfg", "formal/handoffctl/HandoffctlBinding.cfg"),
     ("formal/handoffctl/HandoffctlBinding.tla", "formal/handoffctl/HandoffctlBinding.tla"),
+    (
+        "formal/handoffctl/HandoffctlDependencies.cfg",
+        "formal/handoffctl/HandoffctlDependencies.cfg",
+    ),
+    (
+        "formal/handoffctl/HandoffctlDependencies.tla",
+        "formal/handoffctl/HandoffctlDependencies.tla",
+    ),
     ("formal/handoffctl/HandoffctlFast.cfg", "formal/handoffctl/HandoffctlFast.cfg"),
     ("formal/handoffctl/LIVENESS_COVERAGE.json", "formal/handoffctl/LIVENESS_COVERAGE.json"),
     (

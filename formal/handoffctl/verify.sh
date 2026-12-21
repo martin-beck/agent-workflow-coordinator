@@ -198,6 +198,7 @@ elif [[ "${TIER}" == "pr-fast" ]]; then
     run_model HandoffctlReceiptsFast HandoffctlReceipts
     run_model HandoffctlPublicationFast HandoffctlPublication
     run_model HandoffctlObservation
+    run_model HandoffctlDependencies
     run_model OracleInteractionGates
 elif [[ "${TIER}" == "pr-publication" ]]; then
     # PR publication checks every invariant family. HandoffctlLiveness is the
@@ -207,6 +208,7 @@ elif [[ "${TIER}" == "pr-publication" ]]; then
     run_model HandoffctlLocks
     run_model HandoffctlRun
     run_model HandoffctlStorage
+    run_model HandoffctlDependencies
     run_model HandoffctlReceipts
     run_model HandoffctlPublication
     run_model HandoffctlObservation
@@ -223,6 +225,7 @@ else
     run_model HandoffctlLocks
     run_model HandoffctlRun
     run_model HandoffctlStorage
+    run_model HandoffctlDependencies
     run_model HandoffctlReceipts
     run_model HandoffctlPublication
     run_model HandoffctlObservation
@@ -249,4 +252,4 @@ else
 fi
 timeout --foreground --signal=TERM --kill-after=5s "$(remaining_seconds)" \
     python3 "${SPEC_DIR}/attest.py" --tier "${TIER}" --output "${ATTESTATION}" --jar "${JAR}" --manifest "${MANIFEST}" --execution-classification "${EXECUTION_CLASSIFICATION}" --budget-seconds "${DECLARED_BUDGET_SECONDS}" --started-epoch "${START_EPOCH_SECONDS}" \
-    --models $(if [[ "${TIER}" == "portable-smoke" ]]; then echo HandoffctlBinding; elif [[ "${TIER}" == "pr-fast" ]]; then echo HandoffctlFast HandoffctlReceiptsFast HandoffctlPublicationFast HandoffctlObservation OracleInteractionGates; elif [[ "${TIER}" == "pr-publication" ]]; then echo HandoffctlBinding HandoffctlLocks HandoffctlRun HandoffctlStorage HandoffctlReceipts HandoffctlPublication HandoffctlObservation HandoffctlPredicateLedger HandoffctlAssumptions HandoffctlRetryCircuit HandoffctlAutonomyLimits HandoffctlLiveness HandoffctlRecovery; else printf 'HandoffctlBinding HandoffctlLocks HandoffctlRun HandoffctlStorage HandoffctlReceipts HandoffctlPublication HandoffctlObservation HandoffctlPredicateLedger HandoffctlAssumptions HandoffctlRetryCircuit HandoffctlAutonomyLimits '; (cd "${SPEC_DIR}" && python3 -c 'from slices import OPERATIONS; print(*(f"HandoffctlSlice-{operation}" for operation in OPERATIONS))'); echo HandoffctlRecovery; fi)
+    --models $(if [[ "${TIER}" == "portable-smoke" ]]; then echo HandoffctlBinding; elif [[ "${TIER}" == "pr-fast" ]]; then echo HandoffctlFast HandoffctlReceiptsFast HandoffctlPublicationFast HandoffctlObservation HandoffctlDependencies OracleInteractionGates; elif [[ "${TIER}" == "pr-publication" ]]; then echo HandoffctlBinding HandoffctlLocks HandoffctlRun HandoffctlStorage HandoffctlDependencies HandoffctlReceipts HandoffctlPublication HandoffctlObservation HandoffctlPredicateLedger HandoffctlAssumptions HandoffctlRetryCircuit HandoffctlAutonomyLimits HandoffctlLiveness HandoffctlRecovery; else printf 'HandoffctlBinding HandoffctlLocks HandoffctlRun HandoffctlStorage HandoffctlDependencies HandoffctlReceipts HandoffctlPublication HandoffctlObservation HandoffctlPredicateLedger HandoffctlAssumptions HandoffctlRetryCircuit HandoffctlAutonomyLimits '; (cd "${SPEC_DIR}" && python3 -c 'from slices import OPERATIONS; print(*(f"HandoffctlSlice-{operation}" for operation in OPERATIONS))'); echo HandoffctlRecovery; fi)

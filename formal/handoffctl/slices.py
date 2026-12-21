@@ -10,6 +10,7 @@ from pathlib import Path
 
 OPERATIONS = (
     "promote",
+    "edit-dependencies",
     "resume",
     "unblock",
     "pause",
