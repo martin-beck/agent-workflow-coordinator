@@ -34,7 +34,7 @@ authoritative revision, task status and owner unchanged.
 | Command | Required source | Required actor/revision | Result |
 | --- | --- | --- | --- |
 | `promote` | `planned`, unowned, dependencies done | exact revision | `open` |
-| `edit-dependencies` | inactive, unowned, nonterminal, no execution authority | exact revision, changed valid acyclic graph and reason | dependency set replaced, old and new edges audited |
+| `edit-dependencies` | inactive, unowned, nonterminal, no execution authority or active/terminal transitive dependents | exact revision, changed valid acyclic graph and reason | dependency set replaced, old and new edges audited |
 | `pause` | `in_progress`, owned | exact revision and owner | `blocked`, ownership and lease cleared |
 | `resume` | `blocked`, unowned, paused session | exact revision and session reference | `open` |
 | `unblock` | `blocked`, unowned, no current-revision session | exact revision | `open` |
@@ -57,8 +57,9 @@ does not establish secure erasure of prior storage or backups.
 
 `HandoffctlDependencies` models revision-fenced edits by two competing writers
 on a two-task graph, including inactive-task admission, no-op rejection and
-acyclicity. It abstracts the backend transaction as one atomic transition; it
-does not establish implementation refinement or crash/projection safety. The
+acyclicity. The active/terminal dependent exclusion and supersession paths are
+implementation-tested, not modeled. It abstracts the backend transaction as
+one atomic transition; it does not establish implementation refinement or crash/projection safety. The
 separate lifecycle model still treats `dependencyReady` as immutable.
 
 The publication and exhaustive tiers run both recovery reachability configurations

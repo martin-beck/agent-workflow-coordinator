@@ -11,6 +11,32 @@ from typing import Any
 from tools.status_renderer import graph_errors
 
 
+def require_no_started_dependents(task_id: str, tasks: Any) -> None:
+    """Keep active and terminal history bound to its original prerequisites."""
+    affected = {task_id}
+    while True:
+        expanded = affected | {
+            str(item["id"])
+            for _, item, _ in tasks
+            if affected.intersection(item.get("depends_on", []))
+            or item.get("superseded_by") in affected
+        }
+        if expanded == affected:
+            break
+        affected = expanded
+    protected = sorted(
+        str(item["id"])
+        for _, item, _ in tasks
+        if item["id"] != task_id
+        and item["id"] in affected
+        and item.get("status") in {"in_progress", "done", "cancelled", "superseded"}
+    )
+    if protected:
+        raise RuntimeError(
+            "dependency edit affects active or terminal dependents: " + ", ".join(protected)
+        )
+
+
 def add_parser(commands: Any) -> None:
     item = commands.add_parser("edit-dependencies")
     item.add_argument("task")
@@ -63,5 +89,6 @@ def apply(
     ]
     if errors := graph_errors(candidate):
         raise RuntimeError("invalid dependency graph: " + "; ".join(errors))
+    require_no_started_dependents(str(meta["id"]), tasks)
     meta["depends_on"] = after
     return f"Dependencies changed from {before} to {after}. Reason: {reason}"

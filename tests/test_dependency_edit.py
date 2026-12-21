@@ -43,6 +43,21 @@ def racing_dependency_edit(root: str, start: Any, outcomes: Any) -> None:
         outcomes.put(("accepted", ""))
 
 
+def racing_graph_edit(root: str, start: Any, task_id: str, dependency: str, outcomes: Any) -> None:
+    fixture.configure_child(root)
+    start.wait(5)
+    args = argparse.Namespace(
+        task=task_id, expected_revision=1, dependencies=[dependency], note="race test"
+    )
+    try:
+        with patch.object(CORE, "commit", return_value=True):
+            CORE.mutate(args, "edit-dependencies")
+    except RuntimeError as error:
+        outcomes.put(("rejected", str(error)))
+    else:
+        outcomes.put(("accepted", task_id))
+
+
 class DependencyEditTest(TestCase):
     root: Path
 
@@ -121,6 +136,63 @@ class DependencyEditTest(TestCase):
         ):
             apply(args, meta, tasks)
         self.assertEqual([], meta["depends_on"])
+
+    def test_transitive_started_dependents_block_edits(self) -> None:
+        path = self.make_task("AR-0001", status="blocked")
+        self.make_task("AR-0002", status="planned")
+        self.make_task("AR-0003", status="open", depends_on=["AR-0001"])
+        self.make_task("AR-0004", status="open", depends_on=["AR-0003"])
+        tasks = CORE.all_tasks()
+        args = argparse.Namespace(
+            task="AR-0001", expected_revision=1, dependencies=["AR-0002"], note="waiting"
+        )
+        before = path.read_bytes()
+        for status in ("in_progress", "done", "cancelled", "superseded"):
+            tasks[3][1]["status"] = status
+            with self.subTest(status=status), self.assertRaisesRegex(RuntimeError, "AR-0004"):
+                apply(args, tasks[0][1], tasks)
+            self.assertEqual([], tasks[0][1]["depends_on"])
+        tasks[3][1]["status"] = "open"
+        tasks[3][1]["depends_on"] = []
+        tasks[3][1]["superseded_by"] = "AR-0003"
+        tasks[3][1]["status"] = "superseded"
+        with self.assertRaisesRegex(RuntimeError, "AR-0004"):
+            apply(args, tasks[0][1], tasks)
+        self.assertEqual(before, path.read_bytes())
+
+    def test_git_mutation_rejects_started_dependent_without_writes(self) -> None:
+        path = self.make_task("AR-0001", status="blocked")
+        self.make_task("AR-0002", status="planned")
+        self.make_task("AR-0003", status="done", depends_on=["AR-0001"])
+        before = path.read_bytes()
+        args = argparse.Namespace(
+            task="AR-0001", expected_revision=1, dependencies=["AR-0002"], note="waiting"
+        )
+        with self.assertRaisesRegex(RuntimeError, "active or terminal dependents"):
+            CORE.mutate(args, "edit-dependencies")
+        self.assertEqual(before, path.read_bytes())
+
+    def test_git_cross_node_cycle_race_accepts_only_one_writer(self) -> None:
+        self.make_task("AR-0001")
+        self.make_task("AR-0002")
+        context = multiprocessing.get_context("fork")
+        start = context.Event()
+        outcomes = context.Queue()
+        workers = [
+            context.Process(
+                target=racing_graph_edit, args=(str(self.root), start, source, target, outcomes)
+            )
+            for source, target in (("AR-0001", "AR-0002"), ("AR-0002", "AR-0001"))
+        ]
+        for worker in workers:
+            worker.start()
+        start.set()
+        results = [outcomes.get(timeout=10) for _ in workers]
+        for worker in workers:
+            worker.join(10)
+            self.assertEqual(0, worker.exitcode)
+        self.assertEqual(["accepted", "rejected"], sorted(item[0] for item in results))
+        self.assertEqual([], CORE.graph_errors(CORE.all_tasks()))
 
     def test_private_reason_does_not_change_git_state(self) -> None:
         path = self.make_task("AR-0001", status="blocked")

@@ -251,6 +251,19 @@ def sqlite_dependency_edit_worker(start: Any, outcomes: Any) -> None:
         outcomes.put(("accepted", "edited"))
 
 
+def sqlite_graph_edit_worker(start: Any, task_id: str, dependency: str, outcomes: Any) -> None:
+    start.wait(5)
+    args = argparse.Namespace(
+        task=task_id, expected_revision=1, dependencies=[dependency], note="race test"
+    )
+    try:
+        CORE.mutate(args, "edit-dependencies")
+    except RuntimeError as error:
+        outcomes.put(("rejected", str(error)))
+    else:
+        outcomes.put(("accepted", task_id))
+
+
 def binding_recovery_args(**changes: object) -> argparse.Namespace:
     values = {
         "task": "AR-0001",
@@ -266,6 +279,46 @@ def binding_recovery_args(**changes: object) -> argparse.Namespace:
 
 
 class SQLiteStorageTest(unittest.TestCase):
+    def test_dependency_edit_sqlite_cross_node_cycle_race(self) -> None:
+        self.configure_core(backend="sqlite")
+        backend = self.create([task("AR-0001"), task("AR-0002")])
+        CORE.export_sqlite_projections()
+        context = multiprocessing.get_context("fork")
+        start = context.Event()
+        outcomes: Any = context.Queue()
+        workers = [
+            context.Process(target=sqlite_graph_edit_worker, args=(start, source, target, outcomes))
+            for source, target in (("AR-0001", "AR-0002"), ("AR-0002", "AR-0001"))
+        ]
+        for worker in workers:
+            worker.start()
+        start.set()
+        results = [outcomes.get(timeout=10) for _ in workers]
+        for worker in workers:
+            worker.join(10)
+            self.assertEqual(0, worker.exitcode)
+        self.assertEqual(["accepted", "rejected"], sorted(item[0] for item in results))
+        self.assertEqual([], CORE.graph_errors(backend.load_tasks()))
+
+    def test_dependency_edit_rejects_transitive_terminal_dependent(self) -> None:
+        self.configure_core(backend="sqlite")
+        backend = self.create(
+            [
+                task("AR-0001", status="blocked"),
+                task("AR-0002", status="planned"),
+                task("AR-0003", depends_on=["AR-0001"]),
+                task("AR-0004", status="done", depends_on=["AR-0003"]),
+            ]
+        )
+        CORE.export_sqlite_projections()
+        before = backend.load_tasks()
+        args = argparse.Namespace(
+            task="AR-0001", expected_revision=1, dependencies=["AR-0002"], note="waiting"
+        )
+        with self.assertRaisesRegex(RuntimeError, "AR-0004"):
+            CORE.mutate(args, "edit-dependencies")
+        self.assertEqual(before, backend.load_tasks())
+
     def test_dependency_edit_sqlite_race_has_one_winner(self) -> None:
         self.configure_core(backend="sqlite")
         backend = self.create([task("AR-0001", status="blocked"), task("AR-0002")])

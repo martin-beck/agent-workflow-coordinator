@@ -13,8 +13,9 @@
 - `edit-dependencies TASK --expected-revision REV --dependency AR-NNNN --note REASON`:
   replace the dependency set of an inactive, unowned nonterminal task. Repeat
   `--dependency` for each edge or omit it to clear all edges. The transition
-  rejects no-ops, invalid graphs and outstanding execution authority, and
-  records the previous and new edges with the reason.
+  rejects no-ops, invalid graphs, outstanding execution authority, and edits
+  affecting active or terminal dependents, including transitive and supersession
+  paths. It records the previous and new edges with the reason.
 - `resume`: exact-revision `blocked -> open` by one coherent, unique `TASK@REVISION`
   paused-session reference. Duplicate, cross-task, or internally inconsistent history fails closed.
 - `unblock`: exact-revision `blocked -> open` for an unowned task released on an external
