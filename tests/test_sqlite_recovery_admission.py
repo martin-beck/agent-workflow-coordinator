@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from tools.rollback_control_store import SQLiteBarrierSessionStore, SQLiteRollba
 from tools.sqlite_backup import backup_database
 from tools.sqlite_recovery_admission import (
     RecoveryAdmissionError,
+    _publish_directory,
     admit_recovery_pair,
     backup_control,
     restore_pair,
@@ -88,6 +90,10 @@ class RecoveryAdmissionTests(unittest.TestCase):
 
     def test_sidecar_and_alias_are_rejected(self) -> None:
         Path(str(self.control) + "-wal").touch()
+        with self.assertRaisesRegex(RecoveryAdmissionError, "sidecars"):
+            self.admit()
+        Path(str(self.control) + "-wal").unlink()
+        Path(str(self.control) + "-wal").symlink_to(self.root / "missing")
         with self.assertRaisesRegex(RecoveryAdmissionError, "sidecars"):
             self.admit()
         Path(str(self.control) + "-wal").unlink()
@@ -173,7 +179,52 @@ class RecoveryAdmissionTests(unittest.TestCase):
             observe.return_value.status = "released"
             with self.assertRaisesRegex(OSError, "failed"):
                 restore_pair(bundle, destination, self.binding)
-        self.assertTrue((destination / ".recovery-incomplete").is_file())
+        self.assertFalse(destination.exists())
+        staging = list(self.root.glob(".recovery-*"))
+        self.assertEqual(1, len(staging))
+        self.assertTrue((staging[0] / ".recovery-incomplete").is_file())
+
+    def test_publication_never_replaces_existing_directory(self) -> None:
+        staging = self.root / "stage"
+        staging.mkdir()
+        destination = self.root / "target"
+        destination.mkdir()
+        (destination / "evidence").write_text("preserve")
+        parent = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with self.assertRaisesRegex(RecoveryAdmissionError, "already exists"):
+                _publish_directory(parent, staging.name, destination.name)
+        finally:
+            os.close(parent)
+        self.assertEqual("preserve", (destination / "evidence").read_text())
+        self.assertTrue(staging.is_dir())
+
+    def test_failed_parent_sync_leaves_published_marker(self) -> None:
+        staging = self.root / "stage-sync"
+        staging.mkdir()
+        (staging / ".recovery-incomplete").touch()
+        destination = self.root / "target-sync"
+        parent = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with (
+                patch("tools.sqlite_recovery_admission.os.fsync", side_effect=OSError("sync")),
+                self.assertRaisesRegex(OSError, "sync"),
+            ):
+                _publish_directory(parent, staging.name, destination.name)
+        finally:
+            os.close(parent)
+        self.assertTrue((destination / ".recovery-incomplete").exists())
+
+    def test_symlinked_destination_ancestor_is_rejected(self) -> None:
+        bundle = self.root / "bundle"
+        bundle.mkdir()
+        target = self.root / "target-parent"
+        target.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(target, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "parent must not contain symlinks"):
+            restore_pair(bundle, alias / "runtime", self.binding)
+        self.assertFalse((target / "runtime").exists())
 
     def test_real_sqlite_roundtrip_preserves_history_and_reopens_fence(self) -> None:
         project = "11111111-1111-4111-8111-111111111111"

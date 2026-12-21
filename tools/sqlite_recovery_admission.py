@@ -9,12 +9,15 @@ online-backup artifacts from the same quiescent checkpoint.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import stat
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +29,23 @@ from tools.sqlite_wal_lifecycle import WALLifecycleStore
 
 class RecoveryAdmissionError(RuntimeError):
     """The backup pair cannot safely be admitted for isolated recovery."""
+
+
+def _publish_directory(parent: int, staging: str, destination: str) -> None:
+    """Atomically publish a directory without replacing an existing target."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise RecoveryAdmissionError("atomic no-replacement rename is unavailable")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    result = rename(parent, os.fsencode(staging), parent, os.fsencode(destination), 1)
+    if result:
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            raise RecoveryAdmissionError("restore destination already exists")
+        raise RecoveryAdmissionError(f"atomic recovery publication failed: errno {error}")
+    os.fsync(parent)
 
 
 def _identity(path: Path) -> tuple[int, int, int, int, int]:
@@ -101,7 +121,8 @@ def admit_recovery_pair(
     if authority_before[:2] == control_before[:2]:
         raise RecoveryAdmissionError("authority and control backups must be distinct")
     for path in (authority, control):
-        if any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm")):
+        sidecars = (Path(str(path) + suffix) for suffix in ("-wal", "-shm"))
+        if any(sidecar.exists() or sidecar.is_symlink() for sidecar in sidecars):
             raise RecoveryAdmissionError("backup artifacts must not have SQLite sidecars")
     if len(control_sha256) != 64 or any(c not in "0123456789abcdef" for c in control_sha256):
         raise RecoveryAdmissionError("control backup digest must be lowercase SHA-256")
@@ -125,11 +146,16 @@ def backup_control(source: Path, destination: Path, project_id: str) -> str:
     descriptor = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     os.close(descriptor)
     try:
-        with (
-            sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True) as original,
-            sqlite3.connect(destination) as copy,
-        ):
-            original.backup(copy, pages=64, sleep=0.05)
+        original = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            copy = sqlite3.connect(destination)
+            try:
+                original.backup(copy, pages=64, sleep=0.05)
+                copy.commit()
+            finally:
+                copy.close()
+        finally:
+            original.close()
         _read_control(destination, project_id)
         if _identity(source) != source_identity:
             raise RecoveryAdmissionError("control source changed during backup")
@@ -152,6 +178,11 @@ def backup_pair(root: Path, destination: Path) -> None:
 
     if root.resolve() != core.ROOT.resolve() or Path.cwd().resolve() != root.resolve():
         raise RecoveryAdmissionError("paired backup must run from its bound state root")
+    from tools.sqlite_backup import _safe_parent
+
+    _safe_parent(destination, "paired backup")
+    if destination.resolve().is_relative_to((root / ".runtime").resolve()):
+        raise RecoveryAdmissionError("backup destination must be outside the live runtime")
     if destination.exists() or destination.is_symlink():
         raise RecoveryAdmissionError("backup destination already exists")
     destination.mkdir(mode=0o700)
@@ -206,13 +237,17 @@ def backup_pair(root: Path, destination: Path) -> None:
             os.close(directory)
 
 
-def restore_pair(bundle: Path, destination: Path, binding: dict[str, Any]) -> None:
+def restore_pair(bundle: Path, destination: Path, binding: dict[str, Any]) -> None:  # noqa: C901
     """Restore only into a new private directory; never replace an existing target.
 
     The returned directory is an offline runtime staging area, not an active
     coordinator checkout. Activation and recovery of claims require a separate
     operator-controlled process.
     """
+    from tools.sqlite_backup import _safe_parent
+
+    _safe_parent(destination, "recovery destination")
+    _safe_parent(bundle / "manifest.json", "recovery bundle")
     if destination.exists() or destination.is_symlink():
         raise RecoveryAdmissionError("restore destination already exists")
     manifest_path = bundle / "manifest.json"
@@ -236,16 +271,20 @@ def restore_pair(bundle: Path, destination: Path, binding: dict[str, Any]) -> No
     admit_recovery_pair(
         authority_source, manifest["authority"], control_source, manifest["control_sha256"], binding
     )
-    destination.mkdir(mode=0o700)
-    incomplete = destination / ".recovery-incomplete"
+    parent_status = destination.parent.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(parent_status.st_mode):
+        raise RecoveryAdmissionError("restore destination parent must be a directory")
+    staging = Path(tempfile.mkdtemp(prefix=".recovery-", dir=destination.parent))
+    staging_status = staging.stat(follow_symlinks=False)
+    incomplete = staging / ".recovery-incomplete"
     marker = os.open(incomplete, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     os.fsync(marker)
     os.close(marker)
-    directory = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    directory = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     os.fsync(directory)
     os.close(directory)
-    authority = destination / "coordinator.sqlite3"
-    control = destination / "coordinator.control.sqlite3"
+    authority = staging / "coordinator.sqlite3"
+    control = staging / "coordinator.control.sqlite3"
     for source, target in ((authority_source, authority), (control_source, control)):
         descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         with source.open("rb") as incoming, os.fdopen(descriptor, "wb") as outgoing:
@@ -256,28 +295,53 @@ def restore_pair(bundle: Path, destination: Path, binding: dict[str, Any]) -> No
         authority, manifest["authority"], control, manifest["control_sha256"], binding
     )
     project_id = str(binding["project_id"])
-    authority_lock = destination / "coordinator.authority.lock"
-    control_lock = destination / ".coordinator.control.sqlite3.lock"
+    authority_lock = staging / "coordinator.authority.lock"
+    control_lock = staging / ".coordinator.control.sqlite3.lock"
     provision(
         authority,
-        destination / "coordinator.authority-marker.json",
-        destination / "coordinator.authority-lifecycle.json",
+        staging / "coordinator.authority-marker.json",
+        staging / "coordinator.authority-lifecycle.json",
         authority_lock,
         project_id,
     )
     WALLifecycleStore(
-        destination / ".coordinator.control.sqlite3.lifecycle.json",
+        staging / ".coordinator.control.sqlite3.lifecycle.json",
         project_id,
         (control.stat().st_dev, control.stat().st_ino),
         (authority.stat().st_dev, authority.stat().st_ino),
     ).initialize()
     provision_control_binding(
-        control, destination / "coordinator.control-binding.json", control_lock, project_id
+        control, staging / "coordinator.control-binding.json", control_lock, project_id
     )
-    directory = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    directory = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.fsync(directory)
-        incomplete.unlink()
         os.fsync(directory)
     finally:
         os.close(directory)
+    parent = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    directory = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        current_parent = os.fstat(parent)
+        if (parent_status.st_dev, parent_status.st_ino) != (
+            current_parent.st_dev,
+            current_parent.st_ino,
+        ):
+            raise RecoveryAdmissionError("restore destination parent changed during staging")
+        descriptor_status = os.fstat(directory)
+        if (staging_status.st_dev, staging_status.st_ino) != (
+            descriptor_status.st_dev,
+            descriptor_status.st_ino,
+        ):
+            raise RecoveryAdmissionError("restore staging directory changed during provisioning")
+        entry_status = os.stat(staging.name, dir_fd=parent, follow_symlinks=False)
+        if (entry_status.st_dev, entry_status.st_ino) != (
+            descriptor_status.st_dev,
+            descriptor_status.st_ino,
+        ):
+            raise RecoveryAdmissionError("restore staging directory changed before publication")
+        _publish_directory(parent, staging.name, destination.name)
+        os.unlink(".recovery-incomplete", dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+        os.close(parent)

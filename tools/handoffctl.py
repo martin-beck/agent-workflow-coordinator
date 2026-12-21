@@ -43,6 +43,22 @@ if not __package__:
     if _SCRIPT_ROOT not in sys.path:
         sys.path.insert(0, _SCRIPT_ROOT)
 
+from tools import sqlite_recovery_cli as recovery_cli
+from tools.coordinator_errors import (
+    PRIVATE_HEX_DIGITS,
+    UUID_PRIVACY_EXEMPT,
+    ExternalObservationError,
+    RepairRequiredCoordinatorError,
+    ReplicaDivergedError,
+    SubprocessTimeoutError,
+)
+from tools.coordinator_errors import (
+    PostCommandReconcileError as PostCommandReconcileError,
+)
+from tools.coordinator_errors import (
+    StorageCommittedError as StorageCommittedError,
+)
+
 if __package__:
     from . import (
         assumption_revalidation,
@@ -502,18 +518,14 @@ def storage_backend() -> Backend:
     selection = backend_selection()
     if selection["backend"] == "git":
         return GitBackend()
-    incomplete = RUNTIME / ".recovery-incomplete"
-    if incomplete.exists() or incomplete.is_symlink():
-        raise RuntimeError("SQLite recovery is incomplete; preserve staging and recover explicitly")
+    recovery_cli.require_complete(RUNTIME)
     return SQLiteBackend(DATABASE, project_binding(), TASKS)
 
 
 def mutating_sqlite_backend(
     common_guard: "CoordinatorLockGuard | None" = None,
 ) -> SQLiteBackend:
-    incomplete = RUNTIME / ".recovery-incomplete"
-    if incomplete.exists() or incomplete.is_symlink():
-        raise RuntimeError("SQLite recovery is incomplete; preserve staging and recover explicitly")
+    recovery_cli.require_complete(RUNTIME)
     if not all(
         path.exists()
         for path in (
@@ -640,11 +652,7 @@ def _assert_storage_binding(binding: Meta) -> None:
     if not selection.get("legacy") and selection.get("project_id") != binding["project_id"]:
         raise RuntimeError("storage backend does not match coordinator binding")
     if selection["backend"] == "sqlite":
-        incomplete = RUNTIME / ".recovery-incomplete"
-        if incomplete.exists() or incomplete.is_symlink():
-            raise RuntimeError(
-                "SQLite recovery is incomplete; preserve staging and recover explicitly"
-            )
+        recovery_cli.require_complete(RUNTIME)
         SQLiteBackend(DATABASE, binding, TASKS).load_tasks()
 
 
@@ -743,30 +751,6 @@ def _owned_lock(guard: CoordinatorLockGuard) -> contextlib.AbstractContextManage
 _ACTIVE_LOCK_GUARDS: set[CoordinatorLockGuard] = set()
 
 
-class SubprocessTimeoutError(RuntimeError):
-    pass
-
-
-class RepairRequiredCoordinatorError(RuntimeError):
-    pass
-
-
-class ReplicaDivergedError(RepairRequiredCoordinatorError):
-    pass
-
-
-class ExternalObservationError(RuntimeError):
-    pass
-
-
-class PostCommandReconcileError(RuntimeError):
-    pass
-
-
-class StorageCommittedError(RuntimeError):
-    pass
-
-
 PRIVATE = (
     (re.compile("/" + "home/"), "absolute Linux home path"),
     (re.compile(r"[A-Za-z]:\\Users\\", re.I), "absolute Windows user path"),
@@ -788,18 +772,6 @@ PRIVATE = (
         "session-like UUID",
     ),
 )
-PRIVATE_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
-
-UUID_PRIVACY_EXEMPT = frozenset(
-    {
-        Path(".handoffctl.json"),
-        Path("coordinator.binding.json"),
-        Path("coordinator.backend.json"),
-        Path("tools/handoffctl.py"),
-    }
-)
-
-
 def now() -> str:
     return dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat()
 
@@ -4744,8 +4716,7 @@ def dispatch_fast_command(args: argparse.Namespace) -> int:
 
 
 def dispatch_lifecycle_mutation(args: argparse.Namespace) -> None:
-    note = mutate(args, args.cmd)
-    if note is not None:
+    if (note := mutate(args, args.cmd)) is not None:
         print(note)
 
 
@@ -4763,6 +4734,7 @@ def dispatch_side_effect_command(args: argparse.Namespace) -> bool:
         "rollback": lambda: cmd_rollback(args),
         "render-status": lambda: cmd_render_status(check=args.check),
         "migrate": lambda: cmd_migrate(args),
+        "backup-sqlite": lambda: recovery_cli.backup(sys.modules[__name__], args),
     }
     handler = handlers.get(args.cmd)
     if handler is None:
@@ -4827,6 +4799,7 @@ def dispatch_bound_command(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="cmd", required=True)
+    recovery_cli.add_parsers(commands)
     item = commands.add_parser("init")
     item.add_argument("--state-repository", required=True)
     item.add_argument("--product-repository", required=True)
@@ -5124,6 +5097,9 @@ def main() -> int:
     args = parser.parse_args()
     if args.cmd == "init":
         cmd_init(args)
+        return 0
+    if args.cmd == "restore-sqlite":
+        recovery_cli.restore(sys.modules[__name__], args)
         return 0
     assert_project_binding()
     if args.cmd == "directive":
