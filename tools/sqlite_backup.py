@@ -112,9 +112,10 @@ def _binding(connection: sqlite3.Connection, expected: dict[str, Any]) -> None:
         raise BackupError("backup database binding or active-state check failed")
 
 
-def _integrity(path: Path, binding: dict[str, Any]) -> None:
+def _integrity(path: Path, binding: dict[str, Any], *, immutable: bool = False) -> None:
     try:
-        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        suffix = "&immutable=1" if immutable else ""
+        connection = sqlite3.connect(f"file:{path}?mode=ro{suffix}", uri=True)
         try:
             result = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
             foreign = list(connection.execute("PRAGMA foreign_key_check"))
@@ -471,7 +472,7 @@ def verify_backup(
     _validate_manifest(manifest)
     if manifest.get("database_sha256") != _digest(backup):
         raise BackupError("backup manifest is missing or does not match the backup")
-    _integrity(backup, binding)
+    _integrity(backup, binding, immutable=True)
     _regular(backup, "backup database")
     if _backup_identity(backup) != backup_identity:
         raise BackupError("backup database changed during verification")

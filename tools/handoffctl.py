@@ -4,6 +4,7 @@
 """State."""
 
 import sys
+from pathlib import Path
 
 if __name__ in {"__main__", "handoffctl"}:
     existing = sys.modules.get("tools.handoffctl")
@@ -13,7 +14,9 @@ if __name__ in {"__main__", "handoffctl"}:
 
 if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[1] == "fast":
     from fast_receipt_socket import try_socket_fast  # type: ignore[import-not-found]
+    from sqlite_recovery_cli import require_complete  # type: ignore[import-not-found]
 
+    require_complete(Path(__file__).resolve().parent.parent / ".runtime")
     _FAST_EXIT = try_socket_fast(sys.argv[1:])
     if _FAST_EXIT is not None:
         raise SystemExit(_FAST_EXIT)
@@ -35,7 +38,6 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 if not __package__:
@@ -45,6 +47,23 @@ if not __package__:
 
 from tools import dependency_edit as de
 from tools import legacy_acceptance_repair as lar
+from tools import sqlite_recovery_cli as recovery_cli
+from tools.coordinator_errors import (
+    PRIVATE_HEX_DIGITS,
+    UUID_PRIVACY_EXEMPT,
+    ExternalObservationError,
+    RepairRequiredCoordinatorError,
+)
+from tools.coordinator_errors import (
+    PostCommandReconcileError as PostCommandReconcileError,
+)
+from tools.coordinator_errors import ReplicaDivergedError as ReplicaDivergedError
+from tools.coordinator_errors import (
+    StorageCommittedError as StorageCommittedError,
+)
+from tools.coordinator_errors import SubprocessTimeoutError as SubprocessTimeoutError
+from tools.coordinator_paths import inside as inside
+from tools.coordinator_paths import repository_slug as repository_slug
 
 if __package__:
     from . import (
@@ -417,18 +436,6 @@ def project_settings() -> Meta:
     return value
 
 
-def repository_slug(value: object) -> str:
-    text = str(value or "").strip().removesuffix(".git")
-    if "://" in text:
-        text = text.split("://", 1)[1].split("/", 1)[-1]
-    elif text.startswith("git@") and ":" in text:
-        text = text.split(":", 1)[1]
-    text = text.strip("/")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", text):
-        raise RuntimeError(f"invalid GitHub repository identity: {value}")
-    return text.lower()
-
-
 def backend_selection() -> Meta:
     if not BACKEND_CONFIG.exists():
         return {"schema_version": 1, "backend": "git", "legacy": True}
@@ -494,12 +501,14 @@ def storage_backend() -> Backend:
     selection = backend_selection()
     if selection["backend"] == "git":
         return GitBackend()
+    recovery_cli.require_complete(RUNTIME)
     return SQLiteBackend(DATABASE, project_binding(), TASKS)
 
 
 def mutating_sqlite_backend(
     common_guard: "CoordinatorLockGuard | None" = None,
 ) -> SQLiteBackend:
+    recovery_cli.require_complete(RUNTIME)
     if not all(
         path.exists()
         for path in (
@@ -613,19 +622,13 @@ def git_repository_slug(root: Path) -> str:
     return repository_slug(result.stdout.strip())
 
 
-def inside(candidate: Path, root: Path) -> bool:
-    """Inside."""
-    candidate = candidate.resolve()
-    root = root.resolve()
-    return candidate == root or root in candidate.parents
-
-
 def _assert_storage_binding(binding: Meta) -> None:
     """Check stored identity."""
     selection = backend_selection()
     if not selection.get("legacy") and selection.get("project_id") != binding["project_id"]:
         raise RuntimeError("storage backend does not match coordinator binding")
     if selection["backend"] == "sqlite":
+        recovery_cli.require_complete(RUNTIME)
         SQLiteBackend(DATABASE, binding, TASKS).load_tasks()
 
 
@@ -724,30 +727,6 @@ def _owned_lock(guard: CoordinatorLockGuard) -> contextlib.AbstractContextManage
 _ACTIVE_LOCK_GUARDS: set[CoordinatorLockGuard] = set()
 
 
-class SubprocessTimeoutError(RuntimeError):
-    pass
-
-
-class RepairRequiredCoordinatorError(RuntimeError):
-    pass
-
-
-class ReplicaDivergedError(RepairRequiredCoordinatorError):
-    pass
-
-
-class ExternalObservationError(RuntimeError):
-    pass
-
-
-class PostCommandReconcileError(RuntimeError):
-    pass
-
-
-class StorageCommittedError(RuntimeError):
-    pass
-
-
 PRIVATE = (
     (re.compile("/" + "home/"), "absolute Linux home path"),
     (re.compile(r"[A-Za-z]:\\Users\\", re.I), "absolute Windows user path"),
@@ -768,16 +747,6 @@ PRIVATE = (
         ),
         "session-like UUID",
     ),
-)
-PRIVATE_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
-
-UUID_PRIVACY_EXEMPT = frozenset(
-    {
-        Path(".handoffctl.json"),
-        Path("coordinator.binding.json"),
-        Path("coordinator.backend.json"),
-        Path("tools/handoffctl.py"),
-    }
 )
 
 
@@ -4749,6 +4718,7 @@ def dispatch_side_effect_command(args: argparse.Namespace) -> bool:
         "rollback": lambda: cmd_rollback(args),
         "render-status": lambda: cmd_render_status(check=args.check),
         "migrate": lambda: cmd_migrate(args),
+        "backup-sqlite": lambda: recovery_cli.backup(sys.modules[__name__], args),
     }
     handler = handlers.get(args.cmd)
     if handler is None:
@@ -4813,6 +4783,7 @@ def dispatch_bound_command(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="cmd", required=True)
+    recovery_cli.add_parsers(commands)
     item = commands.add_parser("init")
     item.add_argument("--state-repository", required=True)
     item.add_argument("--product-repository", required=True)
@@ -5112,6 +5083,9 @@ def main() -> int:
     args = parser.parse_args()
     if args.cmd == "init":
         cmd_init(args)
+        return 0
+    if args.cmd == "restore-sqlite":
+        recovery_cli.restore(sys.modules[__name__], args)
         return 0
     assert_project_binding()
     if args.cmd == "directive":

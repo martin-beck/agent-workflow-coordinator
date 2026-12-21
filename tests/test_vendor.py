@@ -437,6 +437,356 @@ exec "$@"
             }.issubset(sources)
         )
 
+    def test_vendored_sqlite_backup_and_isolated_restore(self) -> None:
+        product = Path(self.temporary.name) / "product"
+        product.mkdir()
+        for repository, remote in (
+            (self.target, "https://github.com/owner/state.git"),
+            (product, "https://github.com/owner/product.git"),
+        ):
+            subprocess.run(["git", "init", "-q", str(repository)], check=True)  # noqa: S603, S607
+            subprocess.run(  # noqa: S603
+                ["git", "-C", str(repository), "remote", "add", "origin", remote],  # noqa: S607
+                check=True,
+            )
+        with patch("builtins.print"):
+            VENDOR.sync(ROOT, self.target, CURRENT_VERSION, "e" * 40)
+        cli = [sys.executable, str(self.target / "tools/handoffctl")]
+        init = subprocess.run(  # noqa: S603
+            [
+                *cli,
+                "init",
+                "--state-repository",
+                "owner/state",
+                "--product-repository",
+                "owner/product",
+                "--project-name",
+                "test-project",
+                "--project-title",
+                "Test Project",
+                "--backend",
+                "sqlite",
+            ],
+            cwd=self.target,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, init.returncode, init.stdout + init.stderr)
+        marker = self.target / ".runtime/.recovery-incomplete"
+        marker.touch()
+        for entrypoint in ("handoffctl", "handoffctl.py"):
+            denied = subprocess.run(  # noqa: S603
+                [sys.executable, str(self.target / "tools" / entrypoint), "fast", "--help"],
+                cwd=self.target,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(0, denied.returncode)
+            self.assertIn("SQLite recovery is incomplete", denied.stderr)
+        marker.unlink()
+        series = self.target / "series.json"
+        series.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "repository": "github.com/owner/product",
+                    "issue": {"number": 42, "url": "https://github.com/owner/product/issues/42"},
+                    "issue_digest": "sha256:" + "a" * 64,
+                    "members": [
+                        {
+                            "id": "AR-9000",
+                            "short_title": "Create records",
+                            "scope": "Create records",
+                            "acceptance": "Tests pass",
+                            "ownership": "Coordinator",
+                            "depends_on": [],
+                        }
+                    ],
+                    "finalizer": "AR-9000",
+                }
+            )
+        )
+        plan = subprocess.run(  # noqa: S603
+            [*cli, "issue-series", "plan", "--manifest", str(series)],
+            cwd=self.target,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, plan.returncode, plan.stdout + plan.stderr)
+        digest = json.loads(plan.stdout)["current_state_digest"]
+        created = subprocess.run(  # noqa: S603
+            [
+                *cli,
+                "issue-series",
+                "create",
+                "--manifest",
+                str(series),
+                "--expected-state-digest",
+                digest,
+            ],
+            cwd=self.target,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, created.returncode, created.stdout + created.stderr)
+        promoted = subprocess.run(  # noqa: S603
+            [
+                *cli,
+                "promote",
+                "AR-9000",
+                "--expected-revision",
+                "1",
+                "--note",
+                "Prepare task history for backup",
+            ],
+            cwd=self.target,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, promoted.returncode, promoted.stdout + promoted.stderr)
+        claimed = subprocess.run(  # noqa: S603
+            [*cli, "claim", "AR-9000", "--owner", "backup-test"],
+            cwd=self.target,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, claimed.returncode, claimed.stdout + claimed.stderr)
+        released = subprocess.run(  # noqa: S603
+            [
+                *cli,
+                "release",
+                "AR-9000",
+                "--owner",
+                "backup-test",
+                "--status",
+                "open",
+                "--note",
+                "Preserve history before backup",
+            ],
+            cwd=self.target,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, released.returncode, released.stdout + released.stderr)
+        bundle = Path(self.temporary.name) / "bundle"
+        backup = subprocess.run(  # noqa: S603
+            [*cli, "backup-sqlite", str(bundle)],
+            cwd=self.target,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, backup.returncode, backup.stdout + backup.stderr)
+        backup_direct = Path(self.temporary.name) / "backup-direct"
+        from tools import handoffctl as core
+        from tools.sqlite_recovery_admission import backup_pair
+
+        names = (
+            "ROOT",
+            "DATABASE",
+            "CONTROL_DATABASE",
+            "AUTHORITY_MARKER",
+            "AUTHORITY_LIFECYCLE",
+            "AUTHORITY_LOCK",
+            "CONTROL_BINDING",
+            "CONTROL_LOCK",
+        )
+        paths = (
+            self.target,
+            self.target / ".runtime/coordinator.sqlite3",
+            self.target / ".runtime/coordinator.control.sqlite3",
+            self.target / ".runtime/coordinator.authority-marker.json",
+            self.target / ".runtime/coordinator.authority-lifecycle.json",
+            self.target / ".runtime/coordinator.authority.lock",
+            self.target / ".runtime/coordinator.control-binding.json",
+            self.target / ".runtime/.coordinator.control.sqlite3.lock",
+        )
+        previous = Path.cwd()
+        try:
+            os.chdir(self.target)
+            with (
+                patch.multiple(core, **dict(zip(names, paths, strict=True))),  # type: ignore[call-overload]
+                patch.object(
+                    core,
+                    "project_binding",
+                    return_value=json.loads((self.target / "coordinator.binding.json").read_text()),
+                ),
+            ):
+                backup_pair(self.target, backup_direct)
+        finally:
+            os.chdir(previous)
+        bundle_before = {path.name: path.read_bytes() for path in bundle.iterdir()}
+        self.assertEqual(
+            ["authority.sqlite3", "control.sqlite3", "manifest.json"],
+            sorted(path.name for path in bundle.iterdir()),
+        )
+        isolated = Path(self.temporary.name) / "isolated"
+        isolated.mkdir()
+        subprocess.run(["git", "init", "-q", str(isolated)], check=True)  # noqa: S603, S607
+        subprocess.run(  # noqa: S603
+            [
+                "/usr/bin/git",
+                "-C",
+                str(isolated),
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/owner/state.git",
+            ],
+            check=True,
+        )
+        with patch("builtins.print"):
+            VENDOR.sync(ROOT, isolated, CURRENT_VERSION, "e" * 40)
+        for name in (".handoffctl.json", "coordinator.binding.json", "coordinator.backend.json"):
+            (isolated / name).write_bytes((self.target / name).read_bytes())
+        isolated_cli = [sys.executable, str(isolated / "tools/handoffctl")]
+        restored = subprocess.run(  # noqa: S603
+            [*isolated_cli, "restore-sqlite", str(bundle)],
+            cwd=isolated,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, restored.returncode, restored.stdout + restored.stderr)
+        self.assertEqual(bundle_before, {path.name: path.read_bytes() for path in bundle.iterdir()})
+        import sqlite3
+
+        for filename in ("coordinator.sqlite3", "coordinator.control.sqlite3"):
+            backup_name = (
+                "authority.sqlite3" if filename == "coordinator.sqlite3" else "control.sqlite3"
+            )
+            source = sqlite3.connect(bundle / backup_name)
+            target = sqlite3.connect(isolated / ".runtime" / filename)
+            try:
+                self.assertEqual(list(source.iterdump()), list(target.iterdump()))
+            finally:
+                source.close()
+                target.close()
+        doctor = subprocess.run(  # noqa: S603
+            [*isolated_cli, "doctor"],
+            cwd=isolated,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, doctor.returncode, doctor.stdout + doctor.stderr)
+        reconcile = subprocess.run(  # noqa: S603
+            [*isolated_cli, "reconcile"],
+            cwd=isolated,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, reconcile.returncode, reconcile.stdout + reconcile.stderr)
+        snapshot = subprocess.run(  # noqa: S603
+            [*isolated_cli, "snapshot"],
+            cwd=isolated,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, snapshot.returncode, snapshot.stdout + snapshot.stderr)
+        claim = subprocess.run(  # noqa: S603
+            [*isolated_cli, "claim", "AR-9000", "--owner", "recovery-test"],
+            cwd=isolated,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, claim.returncode, claim.stdout + claim.stderr)
+        repeated = subprocess.run(  # noqa: S603
+            [*isolated_cli, "restore-sqlite", str(bundle)],
+            cwd=isolated,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(0, repeated.returncode)
+        self.assertIn("already exists", repeated.stderr)
+        self.assertNotEqual(
+            (self.target / ".runtime/coordinator.sqlite3").stat().st_ino,
+            (isolated / ".runtime/coordinator.sqlite3").stat().st_ino,
+        )
+        foreign = Path(self.temporary.name) / "foreign"
+        foreign.mkdir()
+        subprocess.run(["git", "init", "-q", str(foreign)], check=True)  # noqa: S603, S607
+        subprocess.run(  # noqa: S603
+            [
+                "/usr/bin/git",
+                "-C",
+                str(foreign),
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/owner/other.git",
+            ],
+            check=True,
+        )
+        with patch("builtins.print"):
+            VENDOR.sync(ROOT, foreign, CURRENT_VERSION, "e" * 40)
+        for name in (".handoffctl.json", "coordinator.binding.json", "coordinator.backend.json"):
+            (foreign / name).write_bytes((self.target / name).read_bytes())
+        denied = subprocess.run(  # noqa: S603
+            [sys.executable, str(foreign / "tools/handoffctl"), "restore-sqlite", str(bundle)],
+            cwd=foreign,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(0, denied.returncode)
+        self.assertIn("origin does not match", denied.stderr)
+        self.assertFalse((foreign / ".runtime").exists())
+        dot_git = foreign / ".git"
+        moved_git = foreign / "git-metadata"
+        dot_git.rename(moved_git)
+        dot_git.symlink_to(moved_git, target_is_directory=True)
+        denied = subprocess.run(  # noqa: S603
+            [sys.executable, str(foreign / "tools/handoffctl"), "restore-sqlite", str(bundle)],
+            cwd=foreign,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(0, denied.returncode)
+        self.assertIn("standalone state checkout", denied.stderr)
+        self.assertFalse((foreign / ".runtime").exists())
+        dot_git.unlink()
+        moved_git.rename(dot_git)
+        remote_update = subprocess.run(  # noqa: S603
+            [
+                "/usr/bin/git",
+                "-C",
+                str(foreign),
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/owner/state.git",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, remote_update.returncode, remote_update.stderr)
+        altered = bundle / "control.sqlite3"
+        altered.write_bytes(altered.read_bytes() + b"corrupt")
+        denied = subprocess.run(  # noqa: S603
+            [sys.executable, str(foreign / "tools/handoffctl"), "restore-sqlite", str(bundle)],
+            cwd=foreign,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(0, denied.returncode)
+        self.assertIn("digest does not match", denied.stderr)
+        self.assertFalse((foreign / ".runtime").exists())
+
     def test_vendored_sqlite_issue_series_create_with_provisioned_barrier(self) -> None:
         product = Path(self.temporary.name) / "product"
         product.mkdir()

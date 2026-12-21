@@ -193,10 +193,33 @@ different repository must receive a fresh vendor snapshot and one-time initializ
 
 ## Backup and recovery
 
-For SQLite projects, `.runtime/coordinator.sqlite3` and its live `-wal`/`-shm` companions are
-authoritative. Back up with Python's standard-library online SQLite backup API or after a clean
-checkpoint; do not copy only the main file while writers are active. Run `doctor` (which includes
-`PRAGMA integrity_check`) after restore. Keep the project binding and backend selector with backups.
+For SQLite projects, the authority and rollback control databases are both required. From the bound
+state root, use `tools/handoffctl backup-sqlite /private/new-backup` to capture a paired online
+backup under the coordinator locks. The destination must not exist. Preserve it as trusted, private
+data: checksums detect accidental corruption, not malicious replacement. The backup is admitted only
+while the control session is released and no barrier or intent is unresolved.
+
+For offline recovery, stop all users of the source authority. Prepare a separate state checkout with
+the same bound origin, project profile, project binding and SQLite backend selector; its `.runtime`
+must not exist. With no other coordinator instance operating that project, run
+`tools/handoffctl restore-sqlite /private/new-backup` from the new state root, followed by
+`tools/handoffctl doctor` and `tools/handoffctl reconcile` to regenerate projections. Recreate any
+private runtime configuration for the isolated host; it is deliberately not copied from the old
+runtime. Revalidate claims and worktree bindings before enabling workers. Never run the original and
+recovered authorities concurrently: local filesystem locks cannot fence another host or copy.
+
+Restore requires a Linux filesystem supporting atomic no-replacement directory rename. It will not
+replace an existing runtime. The completed staging directory is synchronized before publication;
+a failure may leave a private `.recovery-*` staging directory. A directory synchronization failure
+after publication makes the publication outcome ambiguous: preserve both the checkout and backup,
+stop all users, and inspect the runtime before any activation. Never remove an incomplete marker to
+force activation. Database and manifest digests do not authenticate backup provenance. The state
+checkout, backup and their parent directories must be private to trusted operators and must not be
+renamed or modified concurrently during recovery; protection against hostile same-user pathname
+replacement is not provided.
+
+Keep the project binding and backend selector with backups. Do not copy only the main database file
+while writers are active. Doctor includes SQLite integrity checks after restoration.
 For Git projects, Git history remains durable authority and is backed up normally.
 
 To migrate a valid existing Git project, commit or preserve its current state and run:

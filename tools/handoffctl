@@ -4,11 +4,18 @@
 """Command-line entry point for the coordination database."""
 
 import sys
+from pathlib import Path
 
 if len(sys.argv) > 2 and sys.argv[1] == "fast":
     from fast_receipt_socket import try_socket_fast
+    from sqlite_recovery_cli import require_complete
 
-    fast_exit = try_socket_fast(sys.argv[1:])
+    try:
+        require_complete(Path(__file__).resolve().parent.parent / ".runtime")
+        fast_exit = try_socket_fast(sys.argv[1:])
+    except RuntimeError as error:
+        sys.stderr.write(f"ERROR: {error}\n")
+        raise SystemExit(1) from error
     if fast_exit is not None:
         raise SystemExit(fast_exit)
 

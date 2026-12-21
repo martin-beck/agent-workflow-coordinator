@@ -154,8 +154,10 @@ class SQLiteBackupTests(unittest.TestCase):
         original = self.root / "original-backup.sqlite3"
         original_integrity = MODULE._integrity
 
-        def replace_after_integrity(path: Path, binding: dict[str, object]) -> None:
-            original_integrity(path, binding)
+        def replace_after_integrity(
+            path: Path, binding: dict[str, object], *, immutable: bool = False
+        ) -> None:
+            original_integrity(path, binding, immutable=immutable)
             backup.rename(original)
             backup.symlink_to(original)
 
@@ -499,8 +501,10 @@ class SQLiteBackupTests(unittest.TestCase):
         original = self.root / "original-backup.sqlite3"
         original_integrity = MODULE._integrity
 
-        def replace_after_integrity(path: Path, binding: dict[str, object]) -> None:
-            original_integrity(path, binding)
+        def replace_after_integrity(
+            path: Path, binding: dict[str, object], *, immutable: bool = False
+        ) -> None:
+            original_integrity(path, binding, immutable=immutable)
             if path == backup:
                 backup.rename(original)
                 backup.symlink_to(replacement)
@@ -1040,8 +1044,10 @@ class SQLiteBackupTests(unittest.TestCase):
         destination = self.root / "restored.sqlite3"
         original_integrity = MODULE._integrity
 
-        def replace_after_integrity(path: Path, binding: dict[str, object]) -> None:
-            original_integrity(path, binding)
+        def replace_after_integrity(
+            path: Path, binding: dict[str, object], *, immutable: bool = False
+        ) -> None:
+            original_integrity(path, binding, immutable=immutable)
             if path == backup:
                 backup.unlink()
                 replacement.rename(backup)
