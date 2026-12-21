@@ -284,6 +284,59 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                 h.apply_recover_worktree_binding(args, dict(self.meta), [])
                 with patch.dict(os.environ, {"GIT_DIR": str(product / ".git")}):
                     h.apply_recover_worktree_binding(args, dict(self.meta), [])
+                original = subprocess.run(  # noqa: S603
+                    ["/usr/bin/git", "-C", str(product), "rev-parse", "HEAD"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                git(
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "latest task progress",
+                )
+                latest = subprocess.run(  # noqa: S603
+                    ["/usr/bin/git", "-C", str(product), "rev-parse", "HEAD"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                task_meta = {
+                    **self.meta,
+                    "checkpoint_commit": latest,
+                    "product_history_anchor": original,
+                }
+                with self.assertRaisesRegex(RuntimeError, "latest task checkpoint"):
+                    h.apply_recover_worktree_binding(args, dict(task_meta), [])
+                git("worktree", "add", "-qb", "feature/advanced", str(root / "advanced"), latest)
+                advanced = argparse.Namespace(
+                    **{**vars(args), "branch": "feature/advanced", "worktree_key": "advanced"}
+                )
+                h.apply_recover_worktree_binding(advanced, dict(task_meta), [])
+                subprocess.run(  # noqa: S603
+                    [
+                        "/usr/bin/git",
+                        "-C",
+                        str(root / "new-worker"),
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.invalid",
+                        "commit",
+                        "--allow-empty",
+                        "-qm",
+                        "divergent",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                with self.assertRaisesRegex(RuntimeError, "latest task checkpoint"):
+                    h.apply_recover_worktree_binding(args, dict(task_meta), [])
                 with self.assertRaisesRegex(RuntimeError, "requested branch"):
                     h.apply_recover_worktree_binding(
                         argparse.Namespace(**{**vars(args), "branch": "feature/wrong"}),

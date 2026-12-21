@@ -87,13 +87,17 @@ def require_checkpoint_ancestry(
     continuity = git(runtime, clone, "merge-base", "--is-ancestor", trusted, "HEAD", check=False)
     if continuity.returncode != 0:
         raise RuntimeError("replacement clone must descend from the durable task checkpoint commit")
+
+
+def require_latest_checkpoint(runtime: Any, checkout: Path, meta: dict[str, Any]) -> None:
     latest = meta.get("checkpoint_commit")
-    if latest and meta.get("product_history_anchor"):
-        if not isinstance(latest, str) or not runtime.re.fullmatch(r"[0-9a-f]{40}", latest):
-            raise RuntimeError("invalid latest task checkpoint commit")
-        continuity = git(runtime, clone, "merge-base", "--is-ancestor", latest, "HEAD", check=False)
-        if continuity.returncode != 0:
-            raise RuntimeError("replacement clone must descend from the latest task checkpoint")
+    if not latest:
+        return
+    if not isinstance(latest, str) or not runtime.re.fullmatch(r"[0-9a-f]{40}", latest):
+        raise RuntimeError("invalid latest task checkpoint commit")
+    continuity = git(runtime, checkout, "merge-base", "--is-ancestor", latest, "HEAD", check=False)
+    if continuity.returncode != 0:
+        raise RuntimeError("replacement worktree must descend from the latest task checkpoint")
 
 
 def require_registered_worktree(runtime: Any, product: Path, target: Path, checkout: Path) -> None:
@@ -247,6 +251,7 @@ def require_product_worktree(
             if configured != replacement or configured[1] != expected:
                 raise RuntimeError("replacement clone does not match the configured product origin")
             require_checkpoint_ancestry(runtime, product, descriptor, meta)
+        require_latest_checkpoint(runtime, descriptor, meta)
         actual = git(runtime, descriptor, "symbolic-ref", "--short", "-q", "HEAD", check=False)
         if actual.returncode != 0 or actual.stdout.strip() != args.branch:
             raise RuntimeError("replacement worktree branch does not match the requested branch")
