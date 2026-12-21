@@ -145,6 +145,35 @@ class RecoveryAdmissionTests(unittest.TestCase):
         )
         self.assertTrue((destination / "coordinator.authority-marker.json").is_file())
         self.assertTrue((destination / "coordinator.control-binding.json").is_file())
+        self.assertFalse((destination / ".recovery-incomplete").exists())
+
+    def test_interrupted_restore_retains_incomplete_marker(self) -> None:
+        bundle = self.root / "interrupted-bundle"
+        bundle.mkdir()
+        (bundle / "authority.sqlite3").write_bytes(self.authority.read_bytes())
+        (bundle / "control.sqlite3").write_bytes(self.control.read_bytes())
+        (bundle / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "project_id": "project",
+                    "authority": {},
+                    "control_sha256": hashlib.sha256(self.control.read_bytes()).hexdigest(),
+                }
+            )
+        )
+        destination = self.root / "interrupted"
+        with (
+            patch("tools.sqlite_recovery_admission.verify_backup"),
+            patch(
+                "tools.sqlite_recovery_admission.SQLiteBarrierSessionStore.observe_connection"
+            ) as observe,
+            patch("tools.sqlite_recovery_admission.provision", side_effect=OSError("failed")),
+        ):
+            observe.return_value.status = "released"
+            with self.assertRaisesRegex(OSError, "failed"):
+                restore_pair(bundle, destination, self.binding)
+        self.assertTrue((destination / ".recovery-incomplete").is_file())
 
     def test_real_sqlite_roundtrip_preserves_history_and_reopens_fence(self) -> None:
         project = "11111111-1111-4111-8111-111111111111"

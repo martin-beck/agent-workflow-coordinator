@@ -237,6 +237,13 @@ def restore_pair(bundle: Path, destination: Path, binding: dict[str, Any]) -> No
         authority_source, manifest["authority"], control_source, manifest["control_sha256"], binding
     )
     destination.mkdir(mode=0o700)
+    incomplete = destination / ".recovery-incomplete"
+    marker = os.open(incomplete, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    os.fsync(marker)
+    os.close(marker)
+    directory = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    os.fsync(directory)
+    os.close(directory)
     authority = destination / "coordinator.sqlite3"
     control = destination / "coordinator.control.sqlite3"
     for source, target in ((authority_source, authority), (control_source, control)):
@@ -269,6 +276,8 @@ def restore_pair(bundle: Path, destination: Path, binding: dict[str, Any]) -> No
     )
     directory = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        os.fsync(directory)
+        incomplete.unlink()
         os.fsync(directory)
     finally:
         os.close(directory)
