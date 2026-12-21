@@ -175,6 +175,8 @@ class VendorTest(unittest.TestCase):
             "formal/handoffctl/Handoffctl.tla",
             "formal/handoffctl/HandoffctlBinding.cfg",
             "formal/handoffctl/HandoffctlBinding.tla",
+            "formal/handoffctl/HandoffctlDependencies.cfg",
+            "formal/handoffctl/HandoffctlDependencies.tla",
             "formal/handoffctl/HandoffctlFast.cfg",
             "formal/handoffctl/HandoffctlObservation.cfg",
             "formal/handoffctl/HandoffctlObservation.tla",
@@ -306,6 +308,7 @@ exec "$@"
         expected_models = {
             "portable-smoke": {"HandoffctlBinding"},
             "pr-fast": {
+                "HandoffctlDependencies",
                 "HandoffctlFast",
                 "HandoffctlReceiptsFast",
                 "HandoffctlPublicationFast",
@@ -313,6 +316,7 @@ exec "$@"
                 "OracleInteractionGates",
             },
             "pr-publication": {
+                "HandoffctlDependencies",
                 "HandoffctlBinding",
                 "HandoffctlLocks",
                 "HandoffctlRun",

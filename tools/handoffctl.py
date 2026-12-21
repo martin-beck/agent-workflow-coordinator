@@ -45,6 +45,7 @@ if not __package__:
     if _SCRIPT_ROOT not in sys.path:
         sys.path.insert(0, _SCRIPT_ROOT)
 
+from tools import dependency_edit as de
 from tools import sqlite_recovery_cli as recovery_cli
 from tools.coordinator_errors import (
     PRIVATE_HEX_DIGITS,
@@ -310,6 +311,7 @@ LIFECYCLE_MUTATION_COMMANDS = (
     "replace-envelope",
     "release",
     "promote",
+    "edit-dependencies",
     "pause",
     "resume",
     "unblock",
@@ -406,7 +408,7 @@ def short_title_errors(path: Path, task_id: str, value: object) -> list[str]:
     return []
 
 
-COORDINATOR_VERSION = "0.7.19"
+COORDINATOR_VERSION = "0.7.20"
 DEFAULT_PROJECT_SETTINGS: Meta = {
     "schema_version": 1,
     "project_id": "00000000-0000-4000-8000-000000000000",
@@ -642,7 +644,7 @@ def _assert_storage_binding(binding: Meta) -> None:
 
 
 def configured_product_checkout(binding: Meta) -> tuple[Path, Path]:
-    """Validate runtime product identity and return its root and projects directory."""
+    """Validate product identity and return both roots."""
     runtime = config()
     configured_github = runtime.get("github_repository")
     if configured_github and repository_slug(configured_github) != repository_slug(
@@ -3111,6 +3113,7 @@ def lifecycle_transition_handler(
     handlers: dict[str, Callable[[], str]] = {
         "claim": lambda: apply_claim(args, meta, tasks),
         "promote": lambda: apply_promote(args, meta, tasks),
+        "edit-dependencies": de.handlers(globals(), args, meta, tasks),
         "pause": lambda: apply_pause(args, meta),
         "resume": lambda: apply_resume(args, meta, tasks),
         "unblock": lambda: apply_unblock(args, meta, tasks),
@@ -3369,6 +3372,7 @@ def mutate(args: argparse.Namespace, kind: str, policy: EvidencePolicy | None = 
         "recover-execution",
         "abandon-execution",
         "recover-worktree-binding",
+        "edit-dependencies",
     }:
         return _mutate_fenced(args, kind, policy)
     with task_execution_locked(args.task, exclusive=True, phase="task_lifecycle_mutation"):
@@ -4968,6 +4972,7 @@ def main() -> int:
     item.add_argument("--expected-revision", type=int, required=True)
     item.add_argument("--worktree-key", required=True)
     item.add_argument("--note", required=True)
+    de.add_parser(commands)
     from tools.worktree_binding_recovery import add_parser
 
     add_parser(commands)

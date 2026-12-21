@@ -810,7 +810,12 @@ class RollbackControlStoreTests(unittest.TestCase):
     @staticmethod
     def _wait_for_file(path: Path, process: subprocess.Popen[str]) -> None:
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not path.exists():
+        while time.monotonic() < deadline:
+            try:
+                if path.read_bytes().endswith(b"\n"):
+                    return
+            except FileNotFoundError:
+                pass
             if process.poll() is not None:
                 stdout, stderr = process.communicate()
                 raise AssertionError(
@@ -818,13 +823,49 @@ class RollbackControlStoreTests(unittest.TestCase):
                     f"stdout={stdout!r}; stderr={stderr!r}"
                 )
             time.sleep(0.01)
-        if not path.exists():
-            process.kill()
-            stdout, stderr = process.communicate(timeout=5)
-            raise AssertionError(
-                "session subprocess did not reach its checkpoint: "
-                f"stdout={stdout!r}; stderr={stderr!r}"
-            )
+        process.kill()
+        stdout, stderr = process.communicate(timeout=5)
+        raise AssertionError(
+            f"session subprocess did not reach its checkpoint: stdout={stdout!r}; stderr={stderr!r}"
+        )
+
+    def test_wait_for_file_waits_for_complete_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / "ready"
+            ready.write_text("partial", encoding="utf-8")
+            process = MagicMock()
+            process.poll.return_value = None
+            with patch("time.sleep", side_effect=lambda _: ready.write_text("complete\n")):
+                self._wait_for_file(ready, process)
+            self.assertEqual("complete\n", ready.read_text(encoding="utf-8"))
+            process.kill.assert_not_called()
+
+    def test_wait_for_file_reports_exit_before_complete_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / "ready"
+            ready.write_text("partial", encoding="utf-8")
+            process = MagicMock()
+            process.poll.return_value = 1
+            process.returncode = 1
+            process.communicate.return_value = ("", "failed")
+            with self.assertRaisesRegex(AssertionError, "exited early"):
+                self._wait_for_file(ready, process)
+
+    def test_wait_for_file_kills_process_on_incomplete_marker_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / "ready"
+            ready.write_text("partial", encoding="utf-8")
+            process = MagicMock()
+            process.poll.return_value = None
+            process.communicate.return_value = ("", "")
+            with (
+                patch("time.monotonic", side_effect=[0, 0, 11]),
+                patch("time.sleep"),
+                self.assertRaisesRegex(AssertionError, "did not reach its checkpoint"),
+            ):
+                self._wait_for_file(ready, process)
+            process.kill.assert_called_once_with()
+            process.communicate.assert_called_once_with(timeout=5)
 
     def test_v10_subprocess_reopens_wal_session_without_authority_change(self) -> None:
         """Cover clean subprocess reopen only; no admission or fencing claim."""
