@@ -389,6 +389,7 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                 self.assertEqual(expected, checkpoint.product_history_anchor)
                 recovery.apply_checkpoint_binding(checkpoint, meta)
                 meta["checkpoint_commit"] = checkpoint.source_commit
+                first_clone_commit = checkpoint.source_commit
                 git(
                     clone,
                     "-c",
@@ -414,6 +415,35 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                     },
                     [],
                 )
+                # Both the older commit and a divergent branch share the trusted
+                # product base but must not replace the latest task state.
+                git(root, "clone", "-q", str(clone), "stale")
+                stale = root / "stale"
+                git(stale, "checkout", "-qb", "feature/stale", first_clone_commit)
+                git(stale, "remote", "set-url", "origin", "https://github.com/owner/product.git")
+                stale_args = argparse.Namespace(
+                    **{**vars(self.args), "branch": "feature/stale", "worktree_key": "stale"}
+                )
+                latest_meta = {
+                    **self.meta,
+                    "checkpoint_commit": meta["checkpoint_commit"],
+                    "product_history_anchor": meta["product_history_anchor"],
+                }
+                with self.assertRaisesRegex(RuntimeError, "latest task checkpoint"):
+                    h.apply_recover_worktree_binding(stale_args, dict(latest_meta), [])
+                git(
+                    stale,
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "divergent clone progress",
+                )
+                with self.assertRaisesRegex(RuntimeError, "latest task checkpoint"):
+                    h.apply_recover_worktree_binding(stale_args, dict(latest_meta), [])
                 git(clone, "remote", "set-url", "origin", "https://github.com/owner/foreign.git")
                 with self.assertRaisesRegex(RuntimeError, "configured product origin"):
                     h.cmd_checkpoint(checkpoint)
