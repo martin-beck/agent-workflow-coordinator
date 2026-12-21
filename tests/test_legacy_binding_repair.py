@@ -418,6 +418,22 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
             ):
                 h.cmd_checkpoint(checkpoint)
                 self.assertEqual(expected, checkpoint.source_commit)
+                with patch.object(
+                    h, "invocation_worktree", return_value=("worker", "feature/worker")
+                ):
+                    h.cmd_checkpoint(checkpoint)
+                    self.assertEqual(expected, checkpoint.source_commit)
+                    checkpoint.migrate_legacy_state_checkpoint = "f" * 40
+                    with self.assertRaisesRegex(RuntimeError, "exact retained checkpoint"):
+                        h.cmd_checkpoint(checkpoint)
+                    checkpoint.migrate_legacy_state_checkpoint = ""
+                with (
+                    patch.object(
+                        h, "invocation_worktree", return_value=("other", "feature/worker")
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "invocation worktree"),
+                ):
+                    h.cmd_checkpoint(checkpoint)
                 replacement = argparse.Namespace(
                     **{**vars(self.args), "branch": "feature/clone", "worktree_key": "clone"}
                 )

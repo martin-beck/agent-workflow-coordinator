@@ -4069,6 +4069,8 @@ class HandoffTest(unittest.TestCase):
             self.assertFalse(CORE.DATABASE.exists())
 
     def test_checkpoint_captures_source_state_before_task_mutation(self) -> None:
+        from tools import worktree_binding_recovery
+
         self.make_task(
             status="in_progress",
             owner="worker-a",
@@ -4078,10 +4080,13 @@ class HandoffTest(unittest.TestCase):
             task="AR-0001",
             owner="worker-a",
             expected_revision=1,
-            source_commit="c" * 40,
         )
-        with patch.object(CORE, "commit", return_value=True):
-            CORE.mutate(args, "checkpoint")
+        with (
+            patch.object(CORE, "commit", return_value=True),
+            patch.object(worktree_binding_recovery, "checkpoint_source", return_value="c" * 40),
+            patch.dict("sys.modules", {CORE.__name__: CORE}),
+        ):
+            CORE.cmd_checkpoint(args)
         record = CORE.load_checkpoints(CORE.ROOT, "AR-0001")
         self.assertEqual(1, len(record))
         self.assertEqual("c" * 40, record[0]["source_commit"])
@@ -4090,18 +4095,20 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual("c" * 40, meta["checkpoint_commit"])
 
     def test_checkpoint_command_uses_product_head_when_called_from_worktree(self) -> None:
+        from tools import worktree_binding_recovery
+
         args = argparse.Namespace(task="AR-0001", owner="worker-a", expected_revision=1)
         with (
             patch.object(CORE, "invocation_worktree", return_value=("worktree", "branch")),
             patch.object(
-                CORE,
-                "run",
-                return_value=subprocess.CompletedProcess(["git"], 0, stdout="e" * 40 + "\n"),
-            ),
+                worktree_binding_recovery, "checkpoint_source", return_value="e" * 40
+            ) as source,
             patch.object(CORE, "mutate") as mutate,
+            patch.dict("sys.modules", {CORE.__name__: CORE}),
         ):
             CORE.cmd_checkpoint(args)
         self.assertEqual("e" * 40, args.source_commit)
+        source.assert_called_once_with(CORE, args)
         mutate.assert_called_once_with(args, "checkpoint")
 
     def test_explicit_status_render_and_stale_check(self) -> None:

@@ -207,8 +207,9 @@ def migrate_legacy_checkpoint(
 
 
 def checkpoint_source(runtime: Any, args: Any) -> str:
-    """Capture the bound product HEAD when checkpointing from the state checkout."""
+    """Validate the task binding and capture its product HEAD from any invocation."""
     _, meta, _ = runtime.locate(args.task)
+    runtime.assert_invocation_worktree(meta)
     args.checkpoint_binding = (meta.get("worktree_key"), meta.get("branch"))
     args.checkpoint_anchor_before = meta.get("product_history_anchor")
     args.checkpoint_previous = meta.get("checkpoint_commit")

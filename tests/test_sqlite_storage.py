@@ -2184,15 +2184,13 @@ class SQLiteStorageTest(unittest.TestCase):
         stale.write_text("stale\n")
         CORE.export_sqlite_projections()
         CORE.mutate(argparse.Namespace(task="AR-0001", owner="worker", lease_minutes=10), "claim")
-        CORE.mutate(
-            argparse.Namespace(
-                task="AR-0001",
-                owner="worker",
-                expected_revision=2,
-                source_commit="d" * 40,
-            ),
-            "checkpoint",
-        )
+        with (
+            patch.object(binding_recovery, "checkpoint_source", return_value="d" * 40),
+            patch.dict("sys.modules", {CORE.__name__: CORE}),
+        ):
+            CORE.cmd_checkpoint(
+                argparse.Namespace(task="AR-0001", owner="worker", expected_revision=2)
+            )
         args = argparse.Namespace(
             task="AR-0001", owner="worker", timeout_seconds=5.0, command=["/bin/true"]
         )

@@ -3745,12 +3745,7 @@ def cmd_metrics() -> None:
 def cmd_checkpoint(args: argparse.Namespace) -> None:
     from tools import worktree_binding_recovery
 
-    if invocation_worktree() is not None:
-        args.source_commit = run(["git", "rev-parse", "HEAD"]).stdout.strip()
-    else:
-        args.source_commit = worktree_binding_recovery.checkpoint_source(
-            sys.modules[__name__], args
-        )
+    args.source_commit = worktree_binding_recovery.checkpoint_source(sys.modules[__name__], args)
     mutate(args, "checkpoint")
 
 
