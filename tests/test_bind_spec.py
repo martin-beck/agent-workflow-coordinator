@@ -13,8 +13,10 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from fixture_ids import project_uuid
+from test_legacy_binding_repair import bound_envelope
 
 from tools import handoffctl as core
+from tools import worktree_binding_recovery as binding_recovery
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -118,6 +120,127 @@ class BindSpecTests(unittest.TestCase):
         tasks = core.all_tasks()
         core.atomic(self.root / "CURRENT.md", core.render_current(tasks))
         core.atomic(self.root / "STATUS.md", core.render_status_view(tasks))
+
+    def test_complete_binding_recovery_git_audits_and_rolls_back_failure(self) -> None:
+        self.make_task()
+        path, meta, body = core.locate("AR-0001")
+        meta.update(
+            status="open",
+            owner="",
+            claim_expires="",
+            branch="feature/old",
+            worktree_key="old-worker",
+        )
+        binding = bound_envelope()
+        meta.update(binding)
+        core.write_task(path, meta, body)
+        args = argparse.Namespace(
+            task="AR-0001",
+            expected_revision=1,
+            old_branch="feature/old",
+            old_worktree_key="old-worker",
+            branch="feature/new",
+            worktree_key="new-worker",
+            note="verified inactive",
+        )
+        with (
+            patch.object(core, "sync_replica_before_write"),
+            patch.object(core, "push_replica"),
+            patch.object(core, "commit", side_effect=RuntimeError("fixture failure")),
+            patch.object(binding_recovery, "require_product_worktree"),
+        ):
+            before = path.read_bytes()
+            with self.assertRaisesRegex(RuntimeError, "fixture failure"):
+                core.mutate(args, "recover-worktree-binding")
+            self.assertEqual(before, path.read_bytes())
+        with (
+            patch.object(core, "sync_replica_before_write"),
+            patch.object(core, "push_replica"),
+            patch.object(core, "commit", return_value=True),
+            patch.object(binding_recovery, "require_product_worktree"),
+        ):
+            core.mutate(args, "recover-worktree-binding")
+        _, updated, history = core.locate("AR-0001")
+        self.assertEqual(
+            ("feature/new", "new-worker", 2),
+            (updated["branch"], updated["worktree_key"], updated["task_revision"]),
+        )
+        self.assertIn("old-worker on feature/old", history)
+        self.assertIn("new-worker on feature/new", " ".join(history.split()))
+        self.assertIn(str(binding["execution_envelope_digest"]), history)
+        self.assertIn(str(binding["execution_envelope_ref"]), history)
+        self.assertTrue(updated["execution_envelope_rebind_required"])
+        self.assertNotIn("execution_envelope", updated)
+        with self.assertRaisesRegex(RuntimeError, "newly bound"):
+            core.run_envelope_timeout(argparse.Namespace(task="AR-0001"))
+
+    def test_complete_binding_recovery_git_rejects_private_audit(self) -> None:
+        self.make_task()
+        path, meta, body = core.locate("AR-0001")
+        meta.update(
+            status="open",
+            owner="",
+            claim_expires="",
+            branch="feature/ai" + "-ws",
+            worktree_key="old-worker",
+        )
+        core.write_task(path, meta, body)
+        before = path.read_bytes()
+        args = argparse.Namespace(
+            task="AR-0001",
+            expected_revision=1,
+            old_branch="feature/ai" + "-ws",
+            old_worktree_key="old-worker",
+            branch="",
+            worktree_key="",
+            note="verified inactive",
+        )
+        with (
+            patch.object(core, "sync_replica_before_write"),
+            self.assertRaisesRegex(RuntimeError, "audit must be privacy-safe"),
+        ):
+            core.mutate(args, "recover-worktree-binding")
+        self.assertEqual(before, path.read_bytes())
+
+    def test_git_rollback_cannot_change_retired_envelope_specification(self) -> None:
+        self.make_task()
+        path, meta, body = core.locate("AR-0001")
+        meta.update(
+            status="open",
+            owner="",
+            claim_expires="",
+            branch="old",
+            worktree_key="old",
+            **bound_envelope(),
+        )
+        core.write_task(path, meta, body)
+        with patch.object(core, "commit", return_value=True):
+            core.mutate(
+                argparse.Namespace(
+                    task="AR-0001",
+                    expected_revision=1,
+                    old_branch="old",
+                    old_worktree_key="old",
+                    branch="",
+                    worktree_key="",
+                    note="inactive",
+                ),
+                "recover-worktree-binding",
+            )
+        before = path.read_bytes()
+        checkpoint = {
+            "state": {"id": "AR-0001", "status": "open", "spec_ref": "other.json"},
+            "name": "AR-0001-r0001",
+            "source_commit": "a" * 40,
+        }
+        with self.assertRaisesRegex(RuntimeError, "specification conflicts"):
+            core.mutate(
+                argparse.Namespace(
+                    task="AR-0001", expected_revision=2, rollback_checkpoint=checkpoint
+                ),
+                "rollback",
+            )
+        self.assertEqual(before, path.read_bytes())
 
     def write_policy_and_spec(self) -> None:
         (self.root / "task-spec-policy.json").write_text(

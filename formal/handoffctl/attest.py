@@ -217,6 +217,8 @@ def main() -> int:
             "formal/handoffctl/attest.py",
             "formal/handoffctl/LIVENESS_COVERAGE.json",
             "formal/handoffctl/slices.py",
+            "formal/handoffctl/reachability/HandoffctlRecoveryClear.cfg",
+            "formal/handoffctl/reachability/HandoffctlRecoveryReplacement.cfg",
             "formal/evidence.json",
             "formal/tier-evidence.json",
         )

@@ -99,6 +99,7 @@ Propose the smallest deterministic setting, define its type and default, update 
 runtime validation, add enabled/disabled tests, document its effect, and verify it cannot weaken the
 binding or concurrency contract. Avoid executable plugin paths in tracked configuration: importing
 arbitrary project code into the mutation process would enlarge the trusted computing base.
+
 # Audited predicate-ledger repair
 
 ## Private task history recovery
@@ -138,3 +139,24 @@ function immediately validates the completed, inactive, unowned target, task
 specification, fresh candidate and evidence, then appends the audited correction.
 No other command may use this omission, and a normal lifecycle transition still
 validates the complete ledger before it can commit.
+
+# Recovering a stale worktree binding
+
+`handoffctl recover-worktree-binding TASK --expected-revision REV --old-branch BRANCH
+--old-worktree-key KEY --note REASON` clears a complete stale binding on an open,
+unowned task with no lease or outstanding execution.
+Supply both `--branch` and `--worktree-key` to replace it with a registered
+worktree or an independent clone of the configured product on that exact branch.
+Independent clones must have the same origin host and repository as the configured
+product checkout, and their current commit must descend from the durable task
+checkpoint commit present in the product checkout. Git replacement objects are
+ignored during the ancestry check. Without a checkpoint, clear the binding and
+use the normal claim and bind workflow. The command checks the exact old identity,
+rejects active identity conflicts and live retry claims, and retains the old
+and new identities and reason in the task history. If an execution envelope was
+bound, recovery atomically retires it, records its reference, revisions and digest,
+and blocks execution until a later owner binds a distinct successor envelope
+whose permissions do not widen the retired authority. This does not
+bypass execution-envelope or project binding checks. A checkpoint rollback that
+would change the retired envelope task specification is rejected before the
+product revert and again during the state transition.

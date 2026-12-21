@@ -44,7 +44,19 @@ rewrites the coordinator source, Git history, and binding files.
 - `checkpoints/AR-####.jsonl`: bounded task checkpoints. Each record stores task metadata,
   artifact references, a body digest and the signed source commit; raw command output is never
   retained. Create one with `tools/handoffctl checkpoint AR-#### --owner OWNER
-  --expected-revision REV`.
+  --expected-revision REV`. When invoked from the state directory for a task with a
+  bound worktree, the checkpoint captures its product HEAD after validating the
+  registered worktree or independent clone identity and branch. Independent
+  clones must descend from a durable product-history anchor, initialized from the
+  existing product checkpoint when available or the configured checkout HEAD.
+  Clone-only checkpoint commits do not replace this anchor; a replacement clone
+  must also descend from the latest task checkpoint. A missing or mismatched
+  worktree must be repaired before checkpointing from the state directory.
+  To migrate a legacy state-only checkpoint, verify its exact commit and use
+  `--migrate-legacy-state-checkpoint STATE_COMMIT` on the next state-directory
+  checkpoint. The command records the old commit in task history and rejects
+  migration when that commit is present in either product checkout or when a
+  product-history anchor is already established.
 - `rollbacks/operations.jsonl`: bounded rollback journal. Planned, restore-started, completed and
   ambiguous states are durable; an ambiguous operation must be reconciled before retrying.
 - `directives/records.jsonl`: bounded board-directive journal. Each revision carries its authority,

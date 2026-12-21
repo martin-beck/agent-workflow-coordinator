@@ -25,6 +25,7 @@ SOURCE_FILES: tuple[tuple[str, str], ...] = (
     ("tools/execution_abandonment.py", "tools/execution_abandonment.py"),
     ("tools/execution_lifecycle.py", "tools/execution_lifecycle.py"),
     ("tools/legacy_binding_repair.py", "tools/legacy_binding_repair.py"),
+    ("tools/worktree_binding_recovery.py", "tools/worktree_binding_recovery.py"),
     ("tools/change_drift.py", "tools/change_drift.py"),
     ("tools/assumption_revalidation.py", "tools/assumption_revalidation.py"),
     ("tools/resume_card.py", "tools/resume_card.py"),
@@ -127,6 +128,7 @@ SOURCE_FILES: tuple[tuple[str, str], ...] = (
     ("tests/test_execution_envelope.py", "tests/test_execution_envelope.py"),
     ("tests/test_execution_sandbox.py", "tests/test_execution_sandbox.py"),
     ("tests/test_handoffctl_recovery.py", "tests/test_handoffctl_recovery.py"),
+    ("tests/test_legacy_binding_repair.py", "tests/test_legacy_binding_repair.py"),
     ("tests/test_fast_receipts.py", "tests/test_fast_receipts.py"),
     ("tests/test_fast_observation.py", "tests/test_fast_observation.py"),
     ("tests/test_fast_receipt_worker.py", "tests/test_fast_receipt_worker.py"),
@@ -259,6 +261,14 @@ SOURCE_FILES: tuple[tuple[str, str], ...] = (
     ("formal/handoffctl/HandoffctlLiveness.cfg", "formal/handoffctl/HandoffctlLiveness.cfg"),
     ("formal/handoffctl/HandoffctlRecovery.cfg", "formal/handoffctl/HandoffctlRecovery.cfg"),
     ("formal/handoffctl/HandoffctlRecovery.tla", "formal/handoffctl/HandoffctlRecovery.tla"),
+    (
+        "formal/handoffctl/reachability/HandoffctlRecoveryClear.cfg",
+        "formal/handoffctl/reachability/HandoffctlRecoveryClear.cfg",
+    ),
+    (
+        "formal/handoffctl/reachability/HandoffctlRecoveryReplacement.cfg",
+        "formal/handoffctl/reachability/HandoffctlRecoveryReplacement.cfg",
+    ),
     ("formal/handoffctl/HandoffctlRun.cfg", "formal/handoffctl/HandoffctlRun.cfg"),
     ("formal/handoffctl/HandoffctlRun.tla", "formal/handoffctl/HandoffctlRun.tla"),
     (

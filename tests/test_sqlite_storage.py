@@ -23,8 +23,10 @@ from typing import Any, Literal
 from unittest.mock import patch
 
 from fixture_ids import project_uuid
+from test_legacy_binding_repair import bound_envelope
 
 from tools import change_drift
+from tools import worktree_binding_recovery as binding_recovery
 from tools.sqlite_storage import (
     SQLiteAuthorityBinding,
     SQLiteBackend,
@@ -219,7 +221,146 @@ def sqlite_resume_worker(start: Any, outcomes: Any) -> None:
         outcomes.put(("accepted", "open"))
 
 
+def sqlite_binding_recovery_worker(start: Any, outcomes: Any) -> None:
+    """Compete to recover the same exact binding on SQLite authority."""
+    start.wait(5)
+    try:
+        CORE.mutate(binding_recovery_args(), "recover-worktree-binding")
+    except RuntimeError as error:
+        outcomes.put(("rejected", str(error)))
+    else:
+        outcomes.put(("accepted", "recovered"))
+
+
+def binding_recovery_args(**changes: object) -> argparse.Namespace:
+    values = {
+        "task": "AR-0001",
+        "expected_revision": 1,
+        "old_branch": "feature/old",
+        "old_worktree_key": "old-worker",
+        "branch": "",
+        "worktree_key": "",
+        "note": "verified inactive",
+    }
+    values.update(changes)
+    return argparse.Namespace(**values)
+
+
 class SQLiteStorageTest(unittest.TestCase):
+    def test_binding_recovery_sqlite_rejects_private_audit(self) -> None:
+        self.configure_core(backend="sqlite")
+        branch = "feature/ai" + "-ws"
+        backend = self.create([task("AR-0001", branch=branch, worktree_key="old-worker")])
+        before = backend.load_tasks()
+        with self.assertRaisesRegex(RuntimeError, "audit must be privacy-safe"):
+            CORE.mutate(binding_recovery_args(old_branch=branch), "recover-worktree-binding")
+        self.assertEqual(before, backend.load_tasks())
+
+    def test_binding_recovery_sqlite_audit_and_exact_fences(self) -> None:
+        self.configure_core(backend="sqlite")
+        binding = bound_envelope()
+        item = task("AR-0001", branch="feature/old", worktree_key="old-worker")
+        item[1].update(binding)
+        backend = self.create([item])
+        CORE.export_sqlite_projections()
+        for changes in (
+            {"expected_revision": 2},
+            {"old_branch": "feature/wrong"},
+            {"old_worktree_key": "wrong"},
+            {"note": "pass" + "word=fixture-secret"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                CORE.mutate(binding_recovery_args(**changes), "recover-worktree-binding")
+            self.assertEqual(1, backend.load_tasks()[0][1]["task_revision"])
+        with patch.object(binding_recovery, "require_product_worktree"):
+            CORE.mutate(
+                binding_recovery_args(branch="feature/new", worktree_key="new-worker"),
+                "recover-worktree-binding",
+            )
+        _, updated, body = backend.load_tasks()[0]
+        self.assertEqual(
+            ("feature/new", "new-worker", 2),
+            (updated["branch"], updated["worktree_key"], updated["task_revision"]),
+        )
+        self.assertIn("old-worker on feature/old", body)
+        self.assertIn("new-worker on feature/new", " ".join(body.split()))
+        self.assertIn("verified inactive", body)
+        self.assertIn(str(binding["execution_envelope_digest"]), body)
+        self.assertIn(str(binding["execution_envelope_ref"]), body)
+        self.assertTrue(updated["execution_envelope_rebind_required"])
+        self.assertNotIn("execution_envelope", updated)
+        with self.assertRaisesRegex(RuntimeError, "newly bound"):
+            CORE.run_envelope_timeout(argparse.Namespace(task="AR-0001"))
+        projection = (self.tasks / "AR-0001-test.md").read_bytes()
+        CORE.export_sqlite_projections()
+        self.assertEqual(projection, (self.tasks / "AR-0001-test.md").read_bytes())
+
+    def test_sqlite_rollback_cannot_change_retired_envelope_specification(self) -> None:
+        self.configure_core(backend="sqlite")
+        item = task("AR-0001", branch="feature/old", worktree_key="old-worker")
+        item[1].update(bound_envelope())
+        backend = self.create([item])
+        CORE.export_sqlite_projections()
+        CORE.mutate(binding_recovery_args(), "recover-worktree-binding")
+        before = backend.load_tasks()[0]
+        checkpoint = {
+            "state": {"id": "AR-0001", "status": "open", "spec_revision": 2},
+            "name": "AR-0001-r0001",
+            "source_commit": "a" * 40,
+        }
+        with self.assertRaisesRegex(RuntimeError, "specification conflicts"):
+            CORE.mutate(
+                argparse.Namespace(
+                    task="AR-0001", expected_revision=2, rollback_checkpoint=checkpoint
+                ),
+                "rollback",
+            )
+        self.assertEqual(before, backend.load_tasks()[0])
+
+    def test_binding_recovery_sqlite_race(self) -> None:
+        self.configure_core(backend="sqlite")
+        backend = self.create([task("AR-0001", branch="feature/old", worktree_key="old-worker")])
+        CORE.export_sqlite_projections()
+        context = multiprocessing.get_context("fork")
+        start = context.Event()
+        outcomes: Any = context.Queue()
+        workers = [
+            context.Process(target=sqlite_binding_recovery_worker, args=(start, outcomes))
+            for _ in range(2)
+        ]
+        for worker in workers:
+            worker.start()
+        start.set()
+        for worker in workers:
+            worker.join(10)
+            self.assertEqual(0, worker.exitcode)
+        self.assertEqual(
+            ["accepted", "rejected"], sorted(outcomes.get(timeout=2)[0] for _ in workers)
+        )
+        self.assertEqual(
+            ("", "", 2),
+            tuple(
+                backend.load_tasks()[0][1][name]
+                for name in ("branch", "worktree_key", "task_revision")
+            ),
+        )
+
+    def test_binding_recovery_projection_failure_is_recoverable(self) -> None:
+        self.configure_core(backend="sqlite")
+        backend = self.create([task("AR-0001", branch="feature/old", worktree_key="old-worker")])
+        CORE.export_sqlite_projections()
+        with (
+            patch.object(CORE, "export_sqlite_projections", side_effect=OSError(28, "disk full")),
+            self.assertRaisesRegex(CORE.StorageCommittedError, "SQLITE_COMMITTED_EXPORT_FAILED"),
+        ):
+            CORE.mutate(binding_recovery_args(), "recover-worktree-binding")
+        self.assertEqual(2, backend.load_tasks()[0][1]["task_revision"])
+        self.assertIn("feature/old", (self.tasks / "AR-0001-test.md").read_text())
+        CORE.export_sqlite_projections()
+        projected = (self.tasks / "AR-0001-test.md").read_text()
+        self.assertIn("verified inactive", projected)
+        self.assertIn('"branch": ""', projected)
+
     def test_private_history_repair_is_atomic_and_revision_fenced(self) -> None:
         entry = "- 2026-09-08T00:00:00+00:00: note in /" + "home/user/private.\n"
         digest = hashlib.sha256(entry.encode()).hexdigest()
@@ -2043,15 +2184,13 @@ class SQLiteStorageTest(unittest.TestCase):
         stale.write_text("stale\n")
         CORE.export_sqlite_projections()
         CORE.mutate(argparse.Namespace(task="AR-0001", owner="worker", lease_minutes=10), "claim")
-        CORE.mutate(
-            argparse.Namespace(
-                task="AR-0001",
-                owner="worker",
-                expected_revision=2,
-                source_commit="d" * 40,
-            ),
-            "checkpoint",
-        )
+        with (
+            patch.object(binding_recovery, "checkpoint_source", return_value="d" * 40),
+            patch.dict("sys.modules", {CORE.__name__: CORE}),
+        ):
+            CORE.cmd_checkpoint(
+                argparse.Namespace(task="AR-0001", owner="worker", expected_revision=2)
+            )
         args = argparse.Namespace(
             task="AR-0001", owner="worker", timeout_seconds=5.0, command=["/bin/true"]
         )
@@ -2084,6 +2223,94 @@ class SQLiteStorageTest(unittest.TestCase):
         with patch("builtins.print"):
             CORE.cmd_snapshot("AR-0001")
         connection.close()
+
+    def test_legacy_checkpoint_migration_persists_audit_and_product_anchor(self) -> None:
+        for backend in ("git", "sqlite"):
+            with self.subTest(backend=backend), TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.root = root / "state"
+                self.root.mkdir()
+                self.tasks = self.root / "tasks"
+                self.tasks.mkdir()
+                self.database = self.root / ".runtime/coordinator.sqlite3"
+                product = root / "product"
+                product.mkdir()
+
+                def git(directory: Path, *arguments: str) -> str:
+                    return subprocess.run(  # noqa: S603
+                        ["/usr/bin/git", "-C", str(directory), *arguments],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout.strip()
+
+                for directory in (self.root, product):
+                    git(directory, "init", "-q")
+                    git(directory, "config", "user.name", "Test")
+                    git(directory, "config", "user.email", "test@example.invalid")
+                    git(directory, "config", "commit.gpgsign", "false")
+                    git(
+                        directory,
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.invalid",
+                        "commit",
+                        "--allow-empty",
+                        "-qm",
+                        directory.name,
+                    )
+                legacy = git(self.root, "rev-parse", "HEAD")
+                product_head = git(product, "rev-parse", "HEAD")
+                git(product, "worktree", "add", "-qb", "feature/worker", str(root / "worker"))
+                self.configure_core(backend=backend)
+                fixture = task(
+                    "AR-0001",
+                    status="in_progress",
+                    owner="worker",
+                    claim_expires="2099-01-01T00:00:00+00:00",
+                    worktree_key="worker",
+                    branch="feature/worker",
+                    checkpoint_commit=legacy,
+                )
+                if backend == "sqlite":
+                    self.create([fixture])
+                else:
+                    CORE.write_task(self.tasks / fixture[0], fixture[1], fixture[2])
+                args = argparse.Namespace(
+                    task="AR-0001",
+                    owner="worker",
+                    expected_revision=1,
+                    migrate_legacy_state_checkpoint=legacy,
+                )
+                with (
+                    patch.dict("sys.modules", {CORE.__name__: CORE}),
+                    patch.object(CORE, "invocation_worktree", return_value=None),
+                    patch.object(
+                        CORE,
+                        "config",
+                        return_value={"projects_root": str(root), "product_worktree": "product"},
+                    ),
+                ):
+                    CORE.cmd_checkpoint(args)
+                _, saved, body = CORE.locate("AR-0001")
+                self.assertEqual(product_head, saved["checkpoint_commit"])
+                self.assertEqual(product_head, saved["product_history_anchor"])
+                self.assertIn(f"Migrated legacy state checkpoint {legacy}.", body)
+                self.assertEqual(
+                    product_head, CORE.load_checkpoints(self.root, "AR-0001")[-1]["source_commit"]
+                )
+                if backend == "git":
+                    committed_task = git(self.root, "show", "HEAD:tasks/AR-0001-test.md")
+                    committed_checkpoint = git(self.root, "show", "HEAD:checkpoints/AR-0001.jsonl")
+                    committed_meta = json.loads(committed_task.split("---\n", 2)[1])
+                    self.assertEqual(product_head, committed_meta["checkpoint_commit"])
+                    self.assertEqual(product_head, committed_meta["product_history_anchor"])
+                    self.assertIn(f"Migrated legacy state checkpoint {legacy}.", committed_task)
+                    self.assertEqual(
+                        product_head, json.loads(committed_checkpoint)["source_commit"]
+                    )
+                    self.assertNotEqual(legacy, git(self.root, "rev-parse", "HEAD"))
 
     def test_sqlite_session_record_reader_rejects_corrupt_rows(self) -> None:
         self.configure_core(backend="sqlite")

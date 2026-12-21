@@ -368,10 +368,11 @@ class HandoffctlCoverageTests(unittest.TestCase):
         ):
             handoffctl.cmd_metrics()
 
-        checkpoint = argparse.Namespace()
+        checkpoint = argparse.Namespace(task="AR-0001")
         head = subprocess.CompletedProcess(["git"], 0, stdout="a" * 40 + "\n")
         with (
             patch.object(handoffctl, "invocation_worktree", return_value=None),
+            patch.object(handoffctl, "locate", return_value=(Path("task"), {}, "")),
             patch.object(handoffctl, "run", return_value=head) as run,
             patch.object(handoffctl, "mutate") as mutate,
         ):

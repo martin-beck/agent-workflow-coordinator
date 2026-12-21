@@ -42,6 +42,7 @@ authoritative revision, task status and owner unchanged.
 | `update` | `in_progress` | current owner, exact revision | active fields updated |
 | `accept` | `in_progress`, referenced spec | current owner, exact revision, valid evidence metadata | spec acceptance recorded; lifecycle status unchanged |
 | `bind-envelope` | `in_progress`, referenced spec | current owner, exact revision, immutable matching envelope | envelope reference, revision, and digest recorded |
+| `recover-worktree-binding` | `open`, unowned, no lease or outstanding execution | exact revision and old identity; optional valid non-conflicting replacement | old and new identity retained in task history |
 | `release` | `in_progress` | current owner | chosen non-active state, owner and lease cleared |
 | `recover-expired` | expired `in_progress` | exact revision; a verified claim-time worker identity must now be absent unless a validated exact-current session exists; pre-identity records require explicit `--allow-legacy-without-identity` | `open`, ownership cleared; restores `next_action` only from an exact-current session snapshot |
 | `run` record | `in_progress`, unexpired | owner and current revision | bounded result recorded |
@@ -52,6 +53,12 @@ extensions, not actions represented by the existing bounded TLA+ lifecycle
 model. SQLite commits the corrected task and associated event notes in one
 transaction; generated projections can be reconstructed after a crash. This
 does not establish secure erasure of prior storage or backups.
+
+The publication and exhaustive tiers run both recovery reachability configurations
+through the bounded runner. The configurations in `reachability/` deliberately negate
+the success condition: TLC must report the named invariant violation for each
+clear and replacement scenario. They are diagnostic witnesses, not passing
+safety models or evidence of Python-to-model refinement.
 
 The model includes `accept` as a status-preserving, exact-revision transition.
 Its task-spec and evidence-field validation is checked by the concrete Git/SQLite

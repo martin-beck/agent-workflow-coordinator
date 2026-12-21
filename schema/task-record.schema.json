@@ -68,6 +68,7 @@
         "worktree_key": {"type": "string", "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
         "branch": {"type": "string"},
         "checkpoint_commit": {"type": "string"},
+        "product_history_anchor": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "plan": {"type": "string"},
         "depends_on": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/taskId"}},
         "observed_branch": {"type": "string"},
@@ -96,6 +97,19 @@
         "execution_envelope_task_revision": {"type": "integer", "minimum": 1},
         "execution_envelope_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
         "execution_envelope": {"type": "object"},
+        "execution_envelope_rebind_required": {"const": true},
+        "execution_envelope_retired": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["execution_envelope_ref", "execution_envelope_revision", "execution_envelope_task_revision", "execution_envelope_digest", "execution_envelope"],
+            "properties": {
+                "execution_envelope_ref": {"type": "string"},
+                "execution_envelope_revision": {"type": "integer", "minimum": 1},
+                "execution_envelope_task_revision": {"type": "integer", "minimum": 1},
+                "execution_envelope_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                "execution_envelope": {"type": "object"}
+            }
+        },
         "execution_envelope_replacements": {
             "type": "array",
             "maxItems": 16,

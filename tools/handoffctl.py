@@ -285,6 +285,7 @@ LIFECYCLE_MUTATION_COMMANDS = (
     "accept",
     "bind-spec",
     "bind-worktree",
+    "recover-worktree-binding",
     "bind-envelope",
     "replace-envelope",
     "release",
@@ -328,6 +329,7 @@ FIELDS = set(REQ) | {
     "worktree_key",
     "branch",
     "checkpoint_commit",
+    "product_history_anchor",
     "plan",
     "depends_on",
     "observed_branch",
@@ -344,6 +346,8 @@ FIELDS = set(REQ) | {
     "execution_envelope_task_revision",
     "execution_envelope_digest",
     "execution_envelope",
+    "execution_envelope_rebind_required",
+    "execution_envelope_retired",
     "execution_reservation",
     "execution_result",
     "execution_abandonments",
@@ -1477,9 +1481,7 @@ def live_execution_reservation(meta: Meta) -> Meta | None:
     return valid_reservation if expires > dt.datetime.now(dt.UTC) else None
 
 
-def require_no_execution_reservation(meta: Meta) -> None:
-    if meta.get("execution_reservation") is not None:
-        raise RuntimeError("EXECUTION_RECOVERY_REQUIRED: task has a bound execution reservation")
+require_no_execution_reservation = execution_envelope.require_no_execution_reservation
 
 
 def reference_errors(path: Path, meta: Meta) -> list[str]:
@@ -1623,7 +1625,6 @@ def require_claimed_worker_absent(meta: Meta) -> None:
 
 
 def legacy_recovery_admitted(args: argparse.Namespace, meta: Meta) -> bool:
-    """Admit an explicitly acknowledged recovery of a pre-identity legacy claim."""
     if not getattr(args, "allow_legacy_without_identity", False):
         return False
     if "claim_process" in meta:
@@ -2847,6 +2848,12 @@ def apply_repair_legacy_binding(args: argparse.Namespace, meta: Meta, _tasks: li
     return repair(args, meta)
 
 
+def apply_recover_worktree_binding(args: argparse.Namespace, meta: Meta, tasks: list[Task]) -> str:
+    from tools.worktree_binding_recovery import recover
+
+    return recover(globals(), args, meta, tasks)
+
+
 def bind_envelope_candidate(args: argparse.Namespace, meta: Meta) -> tuple[Meta, str]:
     """Load an envelope and verify its identity against the exact task revision."""
     if not isinstance(meta.get("spec_ref"), str) or not isinstance(meta.get("spec_revision"), int):
@@ -2892,6 +2899,7 @@ def apply_bind_envelope(args: argparse.Namespace, meta: Meta) -> str:
                 f"Execution envelope {args.envelope_ref} is already bound."
             )
         raise RuntimeError("bind-envelope requires an unbound execution envelope")
+    execution_envelope.check_recovered_successor(meta, args, envelope)
     meta.update(
         execution_envelope_ref=args.envelope_ref,
         execution_envelope_revision=args.envelope_revision,
@@ -2899,6 +2907,7 @@ def apply_bind_envelope(args: argparse.Namespace, meta: Meta) -> str:
         execution_envelope_digest=actual_digest,
         execution_envelope=envelope,
     )
+    execution_envelope.bound_envelope(meta)
     return f"Bound execution envelope {args.envelope_ref} revision {args.envelope_revision}."
 
 
@@ -2989,14 +2998,12 @@ def apply_owned_change(
 
 
 def require_optional_revision(args: argparse.Namespace, meta: Meta) -> None:
-    """Reject a supplied lifecycle fence without changing legacy owner-only calls."""
     requested = getattr(args, "expected_revision", None)
     if requested is not None and requested != meta["task_revision"]:
         raise RuntimeError(f"stale revision: expected {requested}, current {meta['task_revision']}")
 
 
 def apply_checkpoint(args: argparse.Namespace, meta: Meta) -> str:
-    """Attach the exact source commit to the task before recording its snapshot."""
     if meta.get("owner") != args.owner:
         raise RuntimeError(f"{args.task} is owned by {meta.get('owner') or 'nobody'}")
     if args.expected_revision != meta["task_revision"]:
@@ -3004,8 +3011,11 @@ def apply_checkpoint(args: argparse.Namespace, meta: Meta) -> str:
             f"stale revision: expected {args.expected_revision}, current {meta['task_revision']}"
         )
     require_role_admission(str(args.owner))
+    from tools.worktree_binding_recovery import apply_checkpoint_binding
+
+    apply_checkpoint_binding(args, meta)
     meta["checkpoint_commit"] = str(args.source_commit)
-    return f"Checkpointed source commit {args.source_commit}."
+    return f"Checkpointed source commit {args.source_commit}." + getattr(args, "legacy_audit", "")
 
 
 def apply_rollback(args: argparse.Namespace, meta: Meta) -> str:
@@ -3016,6 +3026,7 @@ def apply_rollback(args: argparse.Namespace, meta: Meta) -> str:
     state = checkpoint["state"]
     if not isinstance(state, dict) or state.get("id") != meta.get("id"):
         raise RuntimeError("rollback checkpoint task does not match target task")
+    execution_envelope.require_compatible_rollback(meta, state)
     if "short_title" in state:
         meta["short_title"] = state["short_title"]
     else:
@@ -3156,6 +3167,7 @@ def lifecycle_transition_handler(
         "bind-spec": lambda: apply_bind_spec(args, meta, policy),
         "bind-worktree": lambda: apply_bind_worktree(args, meta, tasks),
         "repair-legacy-binding": lambda: apply_repair_legacy_binding(args, meta, tasks),
+        "recover-worktree-binding": lambda: apply_recover_worktree_binding(args, meta, tasks),
         "repair-predicate-ledger": lambda: plr.repair(ROOT, args, meta, policy),
         "bind-envelope": lambda: apply_bind_envelope(args, meta),
         "replace-envelope": lambda: apply_replace_envelope(args, meta),
@@ -3386,6 +3398,7 @@ def mutate(args: argparse.Namespace, kind: str, policy: EvidencePolicy | None = 
         "recover-expired",
         "recover-execution",
         "abandon-execution",
+        "recover-worktree-binding",
     }:
         return _mutate_fenced(args, kind, policy)
     with task_execution_locked(args.task, exclusive=True, phase="task_lifecycle_mutation"):
@@ -3730,11 +3743,9 @@ def cmd_metrics() -> None:
 
 
 def cmd_checkpoint(args: argparse.Namespace) -> None:
-    """Capture a bounded task checkpoint before mutating task authority."""
-    if invocation_worktree() is not None:
-        args.source_commit = run(["git", "rev-parse", "HEAD"]).stdout.strip()
-    else:
-        args.source_commit = run(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).stdout.strip()
+    from tools import worktree_binding_recovery
+
+    args.source_commit = worktree_binding_recovery.checkpoint_source(sys.modules[__name__], args)
     mutate(args, "checkpoint")
 
 
@@ -3925,6 +3936,8 @@ def _rollback_target(args: argparse.Namespace) -> tuple[Meta, Path, str, Meta | 
             and not reconcile_requested
         ):
             raise RuntimeError("checkpoint rollback requires explicit ambiguous recovery")
+        _, target, _ = locate(str(checkpoint["task"]))
+        execution_envelope.require_compatible_rollback(target, checkpoint["state"])
         _, product = configured_product_checkout(project_binding())
         current_commit = _product_commit_for_checkpoint(product, str(checkpoint["source_commit"]))
     return checkpoint, product, current_commit, previous
@@ -4192,6 +4205,7 @@ def run_envelope_timeout(args: argparse.Namespace) -> float | None:
     """Require envelope admission for a bound task and return its timeout cap."""
     with locked(exclusive=False, phase="run_envelope_check"):
         _, meta, _ = locate(args.task)
+        execution_envelope.require_fresh_envelope(meta)
         has_envelope = "execution_envelope_ref" in meta
     command_class = getattr(args, "command_class", None)
     if has_envelope and command_class is None:
@@ -4768,11 +4782,10 @@ def dispatch_bound_standard_command(args: argparse.Namespace) -> int:
         return result
     if private_history.dispatch(globals(), args):
         return 0
-    if args.cmd in {"repair-legacy-binding", "repair-predicate-ledger"}:
-        dispatch_lifecycle_mutation(args)
-        return 0
     if args.cmd in (
         *LIFECYCLE_MUTATION_COMMANDS,
+        "repair-legacy-binding",
+        "repair-predicate-ledger",
         "gate",
     ):
         dispatch_lifecycle_mutation(args)
@@ -4860,6 +4873,9 @@ def main() -> int:
     commands.add_parser("board")
     commands.add_parser("metrics")
     item = commands.add_parser("checkpoint")
+    __import__(
+        "tools.worktree_binding_recovery", fromlist=["checkpoint_options"]
+    ).checkpoint_options(item)
     item.add_argument("task")
     item.add_argument("--owner", required=True)
     item.add_argument("--expected-revision", type=int, required=True)
@@ -4980,6 +4996,9 @@ def main() -> int:
     item.add_argument("--expected-revision", type=int, required=True)
     item.add_argument("--worktree-key", required=True)
     item.add_argument("--note", required=True)
+    from tools.worktree_binding_recovery import add_parser
+
+    add_parser(commands)
     plr.add_parser(commands)
     private_history.add_parsers(commands)
     item = commands.add_parser("bind-envelope")
