@@ -5,18 +5,22 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from tools.rollback_control_store import SQLiteBarrierSessionStore, SQLiteRollbackControlStore
+from tools.sqlite_backup import backup_database
 from tools.sqlite_recovery_admission import (
     RecoveryAdmissionError,
     admit_recovery_pair,
     backup_control,
     restore_pair,
 )
+from tools.upgrade_identity import BarrierSessionIdentity, canonical_barrier_session_digest
 
 
 class RecoveryAdmissionTests(unittest.TestCase):
@@ -108,8 +112,6 @@ class RecoveryAdmissionTests(unittest.TestCase):
         self.assertFalse(destination.exists())
 
     def test_isolated_restore_preserves_bytes_and_provisions_new_fences(self) -> None:
-        import json
-
         bundle = self.root / "bundle"
         bundle.mkdir()
         (bundle / "authority.sqlite3").write_bytes(self.authority.read_bytes())
@@ -143,6 +145,78 @@ class RecoveryAdmissionTests(unittest.TestCase):
         )
         self.assertTrue((destination / "coordinator.authority-marker.json").is_file())
         self.assertTrue((destination / "coordinator.control-binding.json").is_file())
+
+    def test_real_sqlite_roundtrip_preserves_history_and_reopens_fence(self) -> None:
+        project = "11111111-1111-4111-8111-111111111111"
+        binding = {
+            "project_id": project,
+            "state_repository": "owner/state",
+            "product_repository": "owner/product",
+        }
+        live = self.root / "live"
+        live.mkdir(mode=0o700)
+        authority = live / "authority.sqlite"
+        with sqlite3.connect(authority) as connection:
+            connection.executescript(
+                "CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT);"
+                "CREATE TABLE events(sequence INTEGER PRIMARY KEY, note TEXT);"
+                "INSERT INTO events VALUES (1,\u0027first\u0027),(2,\u0027second\u0027);"
+            )
+            connection.executemany(
+                "INSERT INTO metadata VALUES (?,?)",
+                (
+                    ("schema_version", "1"),
+                    ("backend", "sqlite"),
+                    ("project_id", project),
+                    ("state_repository", "owner/state"),
+                    ("product_repository", "owner/product"),
+                    ("state", "active"),
+                ),
+            )
+        authority.chmod(0o600)
+        control = live / "coordinator.control.sqlite3"
+        store = SQLiteRollbackControlStore(control, project, authority)
+        values = {
+            "schema_version": 1,
+            "project_id": project,
+            "attempt_id": "baseline-attempt",
+            "state_revision": 1,
+            "authority_revision_at_acquire": "initial",
+            "durable_barrier_id": "baseline-barrier",
+            "fencing_token": "baseline-fence",
+            "fencing_owner": "coordinator-bootstrap",
+        }
+        values["identity_digest"] = canonical_barrier_session_digest(values)
+        SQLiteBarrierSessionStore(store, lambda: "initial").provision_released(
+            BarrierSessionIdentity.from_record(values)
+        )
+        bundle = self.root / "real-bundle"
+        bundle.mkdir()
+        manifest = backup_database(authority, bundle / "authority.sqlite3", binding)
+        digest = backup_control(control, bundle / "control.sqlite3", project)
+        (bundle / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "project_id": project,
+                    "authority": manifest,
+                    "control_sha256": digest,
+                }
+            )
+        )
+        restored = self.root / "restored"
+        restore_pair(bundle, restored, binding)
+        with sqlite3.connect(restored / "coordinator.sqlite3") as connection:
+            self.assertEqual(
+                [(1, "first"), (2, "second")],
+                connection.execute("SELECT sequence,note FROM events ORDER BY sequence").fetchall(),
+            )
+        recovered_store = SQLiteRollbackControlStore(
+            restored / "coordinator.control.sqlite3", project, restored / "coordinator.sqlite3"
+        )
+        state = SQLiteBarrierSessionStore(recovered_store).snapshot()
+        self.assertIsNotNone(state)
+        self.assertEqual("released", state.status)
 
 
 if __name__ == "__main__":
