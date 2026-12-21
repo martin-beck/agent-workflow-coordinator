@@ -964,6 +964,7 @@ class FormalEvidenceTests(unittest.TestCase):
         operations = {
             "promote",
             "edit-dependencies",
+            "repair-legacy-acceptance",
             "resume",
             "unblock",
             "pause",
@@ -997,7 +998,7 @@ class FormalEvidenceTests(unittest.TestCase):
             if name != "model_count":
                 self.assertEqual(value, bounds[name])
         self.assertEqual(13, model_bounds["model_count"])
-        self.assertEqual(22, len(slices))
+        self.assertEqual(23, len(slices))
         for name in (
             "tlc_workers",
             "jvm_heap_mb",
@@ -1021,7 +1022,7 @@ class FormalEvidenceTests(unittest.TestCase):
         module_name = slices["module_name"]
         base = (FORMAL_ROOT / "Handoffctl.cfg").read_text(encoding="utf-8")
         source = (FORMAL_ROOT / "Handoffctl.tla").read_text(encoding="utf-8")
-        self.assertEqual(22, len(operations))
+        self.assertEqual(23, len(operations))
         self.assertEqual(len(operations), len(set(operations)))
         for operation in operations:
             rendered = render_source(source, operation)
@@ -1091,7 +1092,7 @@ class FormalEvidenceTests(unittest.TestCase):
             manifest["profiles"]["portable-smoke"]["models"],
             manifest["profiles"]["full-exhaustive"]["models"],
         )
-        self.assertEqual(35, len(manifest["profiles"]["full-exhaustive"]["models"]))
+        self.assertEqual(36, len(manifest["profiles"]["full-exhaustive"]["models"]))
         self.assertEqual(14, len(manifest["profiles"]["pr-publication"]["models"]))
         self.assertEqual(300, manifest["profiles"]["pr-fast"]["aggregate_budget_seconds"])
         self.assertEqual(900, manifest["profiles"]["pr-publication"]["aggregate_budget_seconds"])

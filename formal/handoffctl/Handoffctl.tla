@@ -31,7 +31,7 @@ ReleaseOperations ==
     {"release_planned", "release_open", "release_blocked", "release_done"}
 
 Operations ==
-    {"promote", "edit-dependencies", "resume", "unblock", "pause", "claim", "heartbeat", "update", "accept", "bind-spec", "bind-worktree", "recover-worktree-binding", "bind-envelope", "replace-envelope", "recover_expired", "recover-execution", "abandon-execution", "change-drift", "assumption"}
+    {"promote", "edit-dependencies", "repair-legacy-acceptance", "resume", "unblock", "pause", "claim", "heartbeat", "update", "accept", "bind-spec", "bind-worktree", "recover-worktree-binding", "bind-envelope", "replace-envelope", "recover_expired", "recover-execution", "abandon-execution", "change-drift", "assumption"}
         \cup ReleaseOperations
 
 Phases == {"waiting", "holding", "releasing", "done"}
@@ -171,6 +171,10 @@ EnabledOperation(p) ==
             /\ status[t] \in {"planned", "open", "blocked", "future"}
             /\ owner[t] = NoActor
             /\ expected[p] = revision[t]
+      [] operation[p] = "repair-legacy-acceptance" ->
+            /\ status[t] = "done"
+            /\ owner[t] = NoActor
+            /\ expected[p] = revision[t]
       [] operation[p] = "resume" ->
             /\ status[t] = "blocked"
             /\ owner[t] = NoActor
@@ -253,7 +257,7 @@ StatusAfter(p) ==
       [] operation[p] = "pause" -> "blocked"
       [] operation[p] = "claim" -> "in_progress"
       [] operation[p] \in {"recover_expired", "abandon-execution"} -> "open"
-      [] operation[p] \in {"edit-dependencies", "heartbeat", "update", "accept", "bind-spec", "bind-worktree", "recover-worktree-binding", "bind-envelope", "replace-envelope", "recover-execution", "abandon-execution", "change-drift", "assumption"} -> status[target[p]]
+      [] operation[p] \in {"edit-dependencies", "repair-legacy-acceptance", "heartbeat", "update", "accept", "bind-spec", "bind-worktree", "recover-worktree-binding", "bind-envelope", "replace-envelope", "recover-execution", "abandon-execution", "change-drift", "assumption"} -> status[target[p]]
       [] operation[p] = "release_planned" -> "planned"
       [] operation[p] = "release_open" -> "open"
       [] operation[p] = "release_blocked" -> "blocked"

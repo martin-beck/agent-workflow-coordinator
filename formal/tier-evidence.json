@@ -52,6 +52,7 @@
         "HandoffctlAutonomyLimits",
         "HandoffctlSlice-promote",
         "HandoffctlSlice-edit-dependencies",
+        "HandoffctlSlice-repair-legacy-acceptance",
         "HandoffctlSlice-resume",
         "HandoffctlSlice-unblock",
         "HandoffctlSlice-pause",

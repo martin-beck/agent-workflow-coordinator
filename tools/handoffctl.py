@@ -46,6 +46,7 @@ if not __package__:
         sys.path.insert(0, _SCRIPT_ROOT)
 
 from tools import dependency_edit as de
+from tools import legacy_acceptance_repair as lar
 from tools import sqlite_recovery_cli as recovery_cli
 from tools.coordinator_errors import (
     PRIVATE_HEX_DIGITS,
@@ -312,6 +313,7 @@ LIFECYCLE_MUTATION_COMMANDS = (
     "release",
     "promote",
     "edit-dependencies",
+    "repair-legacy-acceptance",
     "pause",
     "resume",
     "unblock",
@@ -362,6 +364,7 @@ FIELDS = set(REQ) | {
     "spec_ref",
     "spec_revision",
     "spec_acceptance",
+    "legacy_acceptance_repairs",
     "evidence_ledger",
     "execution_envelope_ref",
     "execution_envelope_revision",
@@ -391,21 +394,7 @@ def task_label(meta: Meta) -> str:
 
 
 def short_title_errors(path: Path, task_id: str, value: object) -> list[str]:
-    if value is None:
-        return []
-    if (
-        not isinstance(value, str)
-        or not value.strip()
-        or any(ord(char) < 32 or ord(char) == 127 for char in value)
-    ):
-        return [f"{task_id}: invalid short_title"]
-    if len(value) > 120:
-        return [f"{task_id}: short_title exceeds 120 characters"]
-    if len(value.split()) > 4:
-        return [f"{task_id}: short_title exceeds four words"]
-    if private_text_errors(path, value):
-        return [f"{task_id}: privacy-unsafe short_title"]
-    return []
+    return lar.short_title_errors(path, task_id, value, private_text_errors)
 
 
 COORDINATOR_VERSION = "0.7.20"
@@ -1520,6 +1509,7 @@ def basic_task_errors(
         *field_errors(path, meta),
         *value_errors(path, meta),
         *reference_errors(path, meta),
+        *lar.history_errors(meta),
         *mutation_admission.task_errors(ROOT, meta, policy, include_ledger=include_ledger),
     ]
 
@@ -3114,6 +3104,7 @@ def lifecycle_transition_handler(
         "claim": lambda: apply_claim(args, meta, tasks),
         "promote": lambda: apply_promote(args, meta, tasks),
         "edit-dependencies": de.handlers(globals(), args, meta, tasks),
+        "repair-legacy-acceptance": lambda: lar.repair(globals(), args, meta, policy),
         "pause": lambda: apply_pause(args, meta),
         "resume": lambda: apply_resume(args, meta, tasks),
         "unblock": lambda: apply_unblock(args, meta, tasks),
@@ -3373,6 +3364,7 @@ def mutate(args: argparse.Namespace, kind: str, policy: EvidencePolicy | None = 
         "abandon-execution",
         "recover-worktree-binding",
         "edit-dependencies",
+        "repair-legacy-acceptance",
     }:
         return _mutate_fenced(args, kind, policy)
     with task_execution_locked(args.task, exclusive=True, phase="task_lifecycle_mutation"):
@@ -4973,6 +4965,7 @@ def main() -> int:
     item.add_argument("--worktree-key", required=True)
     item.add_argument("--note", required=True)
     de.add_parser(commands)
+    lar.add_parser(commands)
     from tools.worktree_binding_recovery import add_parser
 
     add_parser(commands)
