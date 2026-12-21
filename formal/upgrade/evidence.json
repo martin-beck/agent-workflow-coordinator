@@ -102,7 +102,7 @@
       "tests/test_git_authority_mutation.py": "2324555e2234a2d138fb8f7a3e9a277b1b39fc5eaa177bdf44f13652f5184557",
       "tests/test_lock_domain_scope.py": "774b01e8b2741e6cc072ee663f97b74a49fa4e97ed3101cba9252de21bf97ec7",
       "tests/test_mutation_fence.py": "e2bcea7b96bddd2509b79ff9c5eefd57001d1502949aba30cbbd50a9169e1cbb",
-      "tests/test_rollback_control_store.py": "7d0df0cfe800f0f1cf7ffb44e7997b6040fd88c650031308ab1c521a1141da98",
+      "tests/test_rollback_control_store.py": "f8dded657d261d86b43c0e5b200679ea8631c1c22bf58a85d7b4976a1088c7ac",
       "tests/test_sqlite_authority_adapter.py": "3ec84ddc2655a31cb28d54e992ba25f3c9bef6c0213951d7b54aac2ffd55348e",
       "tests/test_sqlite_authority_mutation.py": "7994f4167471b5c55e2af9707e7b3a7baa27ff5cee1a552c7cd2e756601262f1",
       "tests/test_sqlite_backup.py": "506f2056cf024c17af110329035de964c9b84989d309de5b9a96ae2a9ef60af9",
