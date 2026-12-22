@@ -229,7 +229,9 @@ the Git metadata tree. Do not silently change permissions on a shared repository
 verifying the exact authorized branch and commit. Independent Git metadata mounts may
 expose all local history and objects; grant Git metadata only when the exposed content is authorized.
 
-A coordinator crash may leave the linked worktree `HEAD.lock`, its selected branch `.lock`, or a
+A linked publication helper is bound to the coordinator process on Linux; when that coordinator
+dies, the helper terminates its sandbox and cleans its private projection. An uncatchable crash or
+cleanup failure may still leave the linked worktree `HEAD.lock`, its selected branch `.lock`, or a
 private `.handoff-git-parent-*` temporary directory. Do not remove these while the coordinator or
 its sandbox descendants are alive. After confirming that the owner and all descendants have exited,
 inspect the exact worktree and branch, preserve any required evidence, and remove only the stale

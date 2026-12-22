@@ -5,17 +5,22 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import signal
 import subprocess
+import sys
+import time
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
 from unittest.mock import patch
 
 from tools.linked_git_projection import (
     _origin,
+    _projection_command,
     _validate_config,
     build_projection,
     linked_metadata,
@@ -24,6 +29,189 @@ from tools.linked_git_projection import (
 
 
 class OriginTests(unittest.TestCase):
+    def test_coordinator_binding_rejects_invalid_and_dead_parent(self) -> None:
+        from tools import execution_envelope
+
+        for invalid in (None, True, 0, 1, "123"):
+            with self.subTest(value=invalid), self.assertRaisesRegex(RuntimeError, "identity"):
+                execution_envelope._bind_coordinator_lifetime(invalid)
+        libc = unittest.mock.Mock()
+        libc.prctl.return_value = -1
+        with (
+            patch("tools.execution_envelope.signal.signal"),
+            patch("tools.execution_envelope.ctypes.CDLL", return_value=libc),
+            self.assertRaisesRegex(RuntimeError, "cannot bind"),
+        ):
+            execution_envelope._bind_coordinator_lifetime(123)
+        libc.prctl.return_value = 0
+        with (
+            patch("tools.execution_envelope.signal.signal"),
+            patch("tools.execution_envelope.ctypes.CDLL", return_value=libc),
+            patch("tools.execution_envelope.os.getppid", return_value=456),
+            self.assertRaisesRegex(RuntimeError, "coordinator exited"),
+        ):
+            execution_envelope._bind_coordinator_lifetime(123)
+
+    def test_linked_launcher_reaps_on_timeout_and_interruption(self) -> None:
+        from tools import credential_handoff
+
+        with TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            descriptor = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+            args = argparse.Namespace(
+                _envelope_worktree_fd=descriptor,
+                _envelope_worktree=base,
+                _envelope_linked_projection=True,
+                _envelope_branch="selected",
+                _envelope_expected_head="0" * 40,
+            )
+            command = ["python", "-c", "pass", "root", json.dumps({"specification": {}})]
+            try:
+                for failure in (subprocess.TimeoutExpired(command, 1), KeyboardInterrupt()):
+                    with self.subTest(failure=type(failure).__name__):
+                        child = unittest.mock.Mock(pid=1234)
+                        child.wait.side_effect = [failure, -9]
+                        with (
+                            patch("tools.linked_git_projection.publication_fence"),
+                            patch("tools.credential_handoff.subprocess.Popen", return_value=child),
+                            patch("tools.credential_handoff.os.killpg") as kill,
+                            self.assertRaises(type(failure)),
+                        ):
+                            credential_handoff.run_envelope_subprocess(command, 1, args)
+                        kill.assert_called_once_with(1234, signal.SIGKILL)
+                        self.assertEqual(2, child.wait.call_count)
+                child = unittest.mock.Mock(pid=1234)
+                child.wait.return_value = 0
+                with (
+                    patch("tools.linked_git_projection.publication_fence"),
+                    patch("tools.credential_handoff.subprocess.Popen", return_value=child),
+                ):
+                    result = credential_handoff.run_envelope_subprocess(command, 1, args)
+                self.assertEqual(0, result.returncode)
+            finally:
+                os.close(descriptor)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux signals")
+    def test_coordinator_interruptions_reap_helper_before_unlocking(self) -> None:
+        from tools import credential_handoff
+
+        for interrupted_by in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=interrupted_by), TemporaryDirectory() as temporary:
+                base = Path(temporary)
+                ready, late = base / "ready", base / "late"
+                script = (
+                    "import pathlib,sys,time; pathlib.Path(sys.argv[1]).touch(); "
+                    "time.sleep(3); pathlib.Path(sys.argv[2]).touch()"
+                )
+                command = [
+                    sys.executable,
+                    "-c",
+                    script,
+                    str(ready),
+                    json.dumps({"specification": {}}),
+                    str(late),
+                ]
+                # The launcher contract keeps the payload in argv[4].
+                script = script.replace("sys.argv[2]", "sys.argv[3]")
+                command[2] = script
+                descriptor = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+                args = argparse.Namespace(
+                    _envelope_worktree_fd=descriptor,
+                    _envelope_worktree=base,
+                    _envelope_linked_projection=True,
+                    _envelope_branch="selected",
+                    _envelope_expected_head="0" * 40,
+                )
+                try:
+                    with patch("tools.linked_git_projection.publication_fence"):
+                        child = os.fork()
+                        if child == 0:
+                            try:
+                                credential_handoff.run_envelope_subprocess(command, 30, args)
+                            except (KeyboardInterrupt, SystemExit):
+                                os._exit(0)
+                            os._exit(1)
+                        try:
+                            deadline = time.monotonic() + 10
+                            while not ready.exists() and time.monotonic() < deadline:
+                                time.sleep(0.05)
+                            self.assertTrue(ready.exists(), "publication helper did not start")
+                            os.kill(child, interrupted_by)
+                            _, status = os.waitpid(child, 0)
+                            self.assertEqual(0, os.waitstatus_to_exitcode(status))
+                            time.sleep(4)
+                            self.assertFalse(late.exists())
+                        finally:
+                            with suppress(ProcessLookupError, ChildProcessError):
+                                os.kill(child, signal.SIGKILL)
+                                os.waitpid(child, 0)
+                finally:
+                    os.close(descriptor)
+
+    def test_interrupted_projection_command_reaps_child(self) -> None:
+        with TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "late"
+            command = [
+                sys.executable,
+                "-c",
+                "import pathlib,sys,time; time.sleep(2); pathlib.Path(sys.argv[1]).touch()",
+                str(marker),
+            ]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _projection_command(command, timeout=0.1)
+            self.assertFalse(marker.exists())
+
+    def test_failed_projection_command_reports_nonzero_status(self) -> None:
+        with self.assertRaises(subprocess.CalledProcessError):
+            _projection_command([sys.executable, "-c", "raise SystemExit(2)"], timeout=10)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux parent-death signals")
+    def test_coordinator_death_stops_projection_child_and_cleans_data(self) -> None:
+        with TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            projection = base / ".handoff-git-parent-fixture"
+            projection.mkdir()
+            ready = base / "ready"
+            marker = base / "late"
+            source = (
+                "import os,subprocess,sys\n"
+                "parent=os.getpid()\n"
+                "code='\\n'.join([\n"
+                " 'import pathlib,sys',\n"
+                " 'from tools.execution_envelope import _bind_coordinator_lifetime',\n"
+                " 'from tools.linked_git_projection import _projection_command',\n"
+                " 'import shutil',\n"
+                " '_bind_coordinator_lifetime(int(sys.argv[1]))',\n"
+                " 'try:',\n"
+                " ' child = \\\"import pathlib,sys,time;\\\"',\n"
+                " ' child += \\\"pathlib.Path(sys.argv[1]).touch();\\\"',\n"
+                " ' child += \\\"time.sleep(3); pathlib.Path(sys.argv[2]).touch()\\\"',\n"
+                " ' args = [sys.executable, \\\"-c\\\", child, sys.argv[2], sys.argv[3]]',\n"
+                " ' _projection_command(args, timeout=30)',\n"
+                " 'finally:',\n"
+                " ' shutil.rmtree(sys.argv[4])'])\n"
+                "subprocess.Popen([sys.executable,'-c',code,str(parent),*sys.argv[1:]], "
+                "start_new_session=True)\n"
+                "import time; time.sleep(60)\n"
+            )
+            coordinator = subprocess.Popen(  # noqa: S603
+                [sys.executable, "-c", source, str(ready), str(marker), str(projection)]
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists(), "projection helper did not start")
+                coordinator.kill()
+                coordinator.wait(timeout=10)
+                time.sleep(4)
+                self.assertFalse(marker.exists())
+                self.assertFalse(projection.exists())
+            finally:
+                if coordinator.poll() is None:
+                    coordinator.kill()
+                    coordinator.wait(timeout=10)
+
     def test_only_one_literal_credential_free_https_origin_is_accepted(self) -> None:
         self.assertEqual(
             "https://example.test/repo.git",
@@ -63,7 +251,6 @@ class OriginTests(unittest.TestCase):
                 _origin(config)
 
 
-@unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required")
 class LinkedProjectionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = TemporaryDirectory()
@@ -105,6 +292,7 @@ class LinkedProjectionTests(unittest.TestCase):
         )
         return result.stdout
 
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required")
     def test_projection_contains_selected_history_but_not_sibling_objects_or_config(self) -> None:
         self.git("config", "credential.helper", "!malicious-helper")
         destination = self.base / "projection"

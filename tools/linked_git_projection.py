@@ -17,8 +17,9 @@ import stat
 import subprocess
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 MAX_METADATA = 65536
@@ -530,6 +531,22 @@ def prepare_checkpoint(args: object, meta: dict[str, object], worktree: Path) ->
         args._envelope_expected_head = checkpoint  # type: ignore[attr-defined]
 
 
+def _projection_command(
+    command: list[str], *, timeout: float, input_data: bytes | None = None, **kwargs: Any
+) -> None:
+    """Stop and reap a projection child before unwinding an interruption."""
+    result = subprocess.Popen(command, **kwargs)  # noqa: S603
+    try:
+        result.communicate(input=input_data, timeout=timeout)
+    except BaseException:
+        with suppress(ProcessLookupError):
+            result.kill()
+        result.wait()
+        raise
+    if result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, command)
+
+
 def build_projection(
     root_fd: int,
     destination: Path,
@@ -548,9 +565,8 @@ def build_projection(
         if expected_head is not None and oid != expected_head:
             raise RuntimeError("linked Git HEAD differs from the checkpointed commit")
         gitdir = destination / "git"
-        subprocess.run(  # noqa: S603
+        _projection_command(
             [shutil.which("git") or "", "init", "--bare", "-q", str(gitdir)],
-            check=True,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -566,6 +582,7 @@ def build_projection(
         command = [
             "bwrap",
             "--die-with-parent",
+            "--unshare-pid",
             "--unshare-user",
             "--unshare-net",
             "--uid",
@@ -639,13 +656,13 @@ def build_projection(
             )
             resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard_limit))
             try:
-                subprocess.run(  # noqa: S603
+                _projection_command(
                     command,
-                    input=(oid + "\n").encode("ascii"),
+                    input_data=(oid + "\n").encode("ascii"),
+                    stdin=subprocess.PIPE,
                     stdout=output,
                     stderr=subprocess.DEVNULL,
                     pass_fds=(objects_fd,),
-                    check=True,
                     timeout=300,
                     env={"PATH": "/usr/bin:/bin"},
                 )
@@ -654,7 +671,7 @@ def build_projection(
         with pack.open("rb") as source:
             resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard_limit))
             try:
-                subprocess.run(  # noqa: S603
+                _projection_command(
                     [
                         shutil.which("git") or "",
                         f"--git-dir={gitdir}",
@@ -665,7 +682,6 @@ def build_projection(
                     stdin=source,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    check=True,
                     timeout=300,
                     env={
                         "PATH": "/usr/bin:/bin",
@@ -675,12 +691,11 @@ def build_projection(
                 )
             finally:
                 resource.setrlimit(resource.RLIMIT_FSIZE, previous_limit)
-        subprocess.run(  # noqa: S603
+        _projection_command(
             [shutil.which("git") or "", f"--git-dir={gitdir}", "cat-file", "-e", oid + "^{commit}"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            check=True,
             timeout=10,
             env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1"},
         )

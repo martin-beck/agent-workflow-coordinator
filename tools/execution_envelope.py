@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import datetime as dt
 import hashlib
 import json
@@ -1039,6 +1040,9 @@ def _run_sandbox_helper() -> None:  # noqa: C901 -- descriptor-bound sandbox set
     payload = json.loads(sys.argv[2])
     command = [str(item) for item in payload["command"]]
     specification = payload["specification"]
+    coordinator_pid = specification.get("coordinator_pid")
+    if coordinator_pid is not None:
+        _bind_coordinator_lifetime(coordinator_pid)
     root = Path(specification["root"])
     root_fd = specification.get("root_fd")
     opened: list[int] = []
@@ -1153,6 +1157,27 @@ def _run_sandbox_helper() -> None:  # noqa: C901 -- descriptor-bound sandbox set
                 os.close(fd)
         if projection is not None:
             projection.cleanup()
+        if coordinator_pid is not None:
+            with suppress(FileNotFoundError):
+                shutil.rmtree(specification["projection_parent"])
+
+
+def _bind_coordinator_lifetime(expected_pid: object) -> None:
+    """Terminate the helper if its original coordinator disappears on Linux."""
+    if type(expected_pid) is not int or expected_pid <= 1:
+        raise RuntimeError("linked publication coordinator identity is invalid")
+
+    def terminate(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    libc = ctypes.CDLL(None, use_errno=True)
+    # PR_SET_PDEATHSIG binds to the creating thread; compare PPID after setting
+    # it to close the race where that parent died before this helper started.
+    if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0:
+        raise RuntimeError("cannot bind linked publication helper to its coordinator")
+    if os.getppid() != expected_pid:
+        raise RuntimeError("linked publication coordinator exited before helper startup")
 
 
 def envelope_scope_path(root: Path, relative: str) -> Path:

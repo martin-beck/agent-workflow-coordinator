@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -315,6 +316,59 @@ class VendoredLinkedPublicationTests(unittest.TestCase):
             self.assertEqual(124, timed_out.returncode, timed_out.stdout + timed_out.stderr)
             self.assertIn("started", timed_out.stdout.splitlines())
             self.assertEqual([], list(base.glob(".handoff-git-parent-*")))
+
+            interrupted = subprocess.Popen(  # noqa: S603
+                [
+                    *cli,
+                    "run",
+                    "--owner",
+                    "fixture-worker",
+                    "--timeout-seconds",
+                    "60",
+                    "--command-class",
+                    "git-publication",
+                    "--scope-path",
+                    "product:source",
+                    "--authorize-external-side-effects",
+                    "AR-0001",
+                    "--",
+                    "sh",
+                    "-c",
+                    "setsid sh -c 'sleep 3; touch /worktree/product/source/orphan' "
+                    ">/dev/null 2>&1 & echo ready; sleep 60",
+                ],
+                cwd=state,
+                env={
+                    **os.environ,
+                    "PATH": str(observations) + os.pathsep + os.environ["PATH"],
+                    "TMPDIR": str(base),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            try:
+                self.assertIsNotNone(interrupted.stdout)
+                assert interrupted.stdout is not None
+                while interrupted.stdout.readline().strip() != "ready":
+                    self.assertIsNone(interrupted.poll(), "coordinator exited before readiness")
+                interrupted.send_signal(signal.SIGKILL)
+                interrupted.wait(timeout=10)
+                time.sleep(4)
+                self.assertFalse((linked / "source/orphan").exists())
+                self.assertEqual([], list(base.glob(".handoff-git-parent-*")))
+                self.assertTrue((product / ".git/worktrees/linked/HEAD.lock").exists())
+                self.assertTrue((product / ".git/refs/heads/selected.lock").exists())
+                self.assertEqual(-signal.SIGKILL, interrupted.returncode)
+            finally:
+                if interrupted.poll() is None:
+                    interrupted.kill()
+                    interrupted.wait(timeout=10)
+                if interrupted.stdout:
+                    interrupted.stdout.close()
+                if interrupted.stderr:
+                    interrupted.stderr.close()
 
             if os.environ.get("AWC_READ_ONLY_GH_ACCEPTANCE") == "1":
                 gh = shutil.which("gh")

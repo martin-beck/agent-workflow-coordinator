@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import tempfile
+import threading
 from contextlib import suppress
 
 if __package__:
@@ -40,6 +41,7 @@ def run_envelope_subprocess(
             ):
                 payload = json.loads(command[4])
                 payload["specification"]["projection_parent"] = temporary
+                payload["specification"]["coordinator_pid"] = os.getpid()
                 scoped_command = list(command)
                 scoped_command[4] = json.dumps(payload)
                 process = subprocess.Popen(  # noqa: S603
@@ -49,13 +51,24 @@ def run_envelope_subprocess(
                     pass_fds=tuple(pass_fds),
                     start_new_session=True,
                 )
+                previous_term = None
+                if threading.current_thread() is threading.main_thread():
+                    previous_term = signal.getsignal(signal.SIGTERM)
+
+                    def terminate(signum: int, _frame: object) -> None:
+                        raise SystemExit(128 + signum)
+
+                    signal.signal(signal.SIGTERM, terminate)
                 try:
                     returncode = process.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
+                except BaseException:
                     with suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
                     raise
+                finally:
+                    if previous_term is not None:
+                        signal.signal(signal.SIGTERM, previous_term)
                 return subprocess.CompletedProcess(scoped_command, returncode)
         return subprocess.run(  # noqa: S603
             command,
