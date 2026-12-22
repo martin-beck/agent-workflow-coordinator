@@ -1,0 +1,561 @@
+# Copyright (C) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Privacy and malformed-input tests for linked-worktree projections."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import signal
+import subprocess
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory, gettempdir
+from unittest.mock import patch
+
+from tools.linked_git_projection import (
+    _origin,
+    _validate_config,
+    build_projection,
+    linked_metadata,
+    publication_fence,
+)
+
+
+class OriginTests(unittest.TestCase):
+    def test_only_one_literal_credential_free_https_origin_is_accepted(self) -> None:
+        self.assertEqual(
+            "https://example.test/repo.git",
+            _origin(b'[remote "origin"]\nurl = https://example.test/repo.git\n'),
+        )
+        for value in (
+            b"https://name:secret@example.test/repo",
+            b"file:///tmp/repo",
+            b"https://example.test/repo?token=secret",
+            b'"https://example.test/repo#fragment"',
+            b"https://example.test:444/repo",
+            b"https://example.test/",
+            b"https://example.test/repo\nurl = https://example.test/other",
+        ):
+            with self.subTest(value=value), self.assertRaises(RuntimeError):
+                _origin(b'[remote "origin"]\nurl = ' + value + b"\n")
+
+    def test_missing_duplicate_and_malformed_repository_formats_are_rejected(self) -> None:
+        invalid = (
+            b"[core]\nbare = false\n",
+            b"[core]\nrepositoryformatversion = 1\n",
+            b"[core]\nrepositoryformatversion = 0\nrepositoryformatversion = 0\n",
+            b"[core\nmalformed",
+        )
+        for config in invalid:
+            with self.subTest(config=config), self.assertRaises(RuntimeError):
+                _validate_config(config)
+
+    def test_origin_requires_exactly_one_valid_value(self) -> None:
+        for config in (
+            b"[core]\nbare = false\n",
+            b'[remote "origin"]\nurl = "https://example.test/one"\n'
+            b'url = "https://example.test/two"\n',
+            b'[remote "origin"]\nurl = https://example.test:invalid/repo\n',
+        ):
+            with self.subTest(config=config), self.assertRaises(RuntimeError):
+                _origin(config)
+
+
+@unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required")
+class LinkedProjectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.base.chmod(0o700)
+        self.repo = self.base / "repo"
+        self.worktree = self.base / "worktree"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.git("config", "remote.origin.url", "https://example.test/repo.git")
+        (self.repo / "file").write_text("public\n", encoding="utf-8")
+        self.git("add", "file")
+        self.git("commit", "-qm", "base")
+        self.git("worktree", "add", "-qb", "selected", str(self.worktree))
+        self.git("checkout", "-qb", "sibling")
+        (self.repo / "private").write_text("sibling-secret\n", encoding="utf-8")
+        self.git("add", "private")
+        self.git("commit", "-qm", "sibling")
+        self.repo.chmod(0o700)
+        self.worktree.chmod(0o700)
+        for root, _directories, files in os.walk(self.repo / ".git"):
+            Path(root).chmod(0o700)
+            for name in files:
+                (Path(root) / name).chmod(0o600)
+        (self.worktree / ".git").chmod(0o600)
+        self.secret = self.git("rev-parse", "HEAD:private").strip()
+        self.descriptor = os.open(self.worktree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.addCleanup(os.close, self.descriptor)
+
+    def git(self, *args: str, check: bool = True) -> str:
+        result = subprocess.run(  # noqa: S603
+            [shutil.which("git") or "", "-C", str(self.repo), *args],
+            capture_output=True,
+            text=True,
+            check=check,
+        )
+        return result.stdout
+
+    def test_projection_contains_selected_history_but_not_sibling_objects_or_config(self) -> None:
+        self.git("config", "credential.helper", "!malicious-helper")
+        destination = self.base / "projection"
+        destination.mkdir()
+        build_projection(self.descriptor, destination)
+        isolated = destination / "git"
+        result = subprocess.run(  # noqa: S603
+            [shutil.which("git") or "", f"--git-dir={isolated}", "cat-file", "-e", self.secret],
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertNotIn("malicious-helper", (isolated / "config").read_text())
+        self.assertEqual("ref: refs/heads/selected\n", (isolated / "HEAD").read_text())
+        self.assertFalse((isolated / "refs/heads/sibling").exists())
+
+    def test_alternate_object_store_is_rejected(self) -> None:
+        (self.repo / ".git/objects/info/alternates").write_text(str(self.base / "other") + "\n")
+        (self.repo / ".git/objects/info/alternates").chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, "alternate objects"):
+            linked_metadata(self.descriptor)
+
+    def test_object_store_symlink_is_rejected(self) -> None:
+        (self.repo / ".git/objects/info/escape").symlink_to(self.base)
+        with self.assertRaisesRegex(RuntimeError, "object store contains a symlink"):
+            linked_metadata(self.descriptor)
+
+    def test_object_store_writable_by_others_is_rejected(self) -> None:
+        (self.repo / ".git/objects").chmod(0o770)
+        with self.assertRaisesRegex(
+            RuntimeError, "writable by others.*independently reviewed private clone"
+        ):
+            linked_metadata(self.descriptor)
+
+    def test_repository_extensions_are_rejected(self) -> None:
+        self.git("config", "extensions.worktreeConfig", "true")
+        with self.assertRaisesRegex(RuntimeError, "format is unsupported"):
+            linked_metadata(self.descriptor)
+
+    def test_object_store_hardlinks_and_partial_clone_are_rejected(self) -> None:
+        info = self.repo / ".git/objects/info"
+        original = info / "object"
+        original.write_text("fixture", encoding="utf-8")
+        original.chmod(0o600)
+        hardlink = info / "second"
+        os.link(original, hardlink)
+        with self.assertRaisesRegex(RuntimeError, "hard-linked"):
+            linked_metadata(self.descriptor)
+        hardlink.unlink()
+        original.rename(info / "fixture.promisor")
+        with self.assertRaisesRegex(RuntimeError, "partial clone"):
+            linked_metadata(self.descriptor)
+
+    def test_object_store_special_file_is_rejected(self) -> None:
+        os.mkfifo(self.repo / ".git/objects/info/special", 0o600)
+        with self.assertRaisesRegex(RuntimeError, "special file"):
+            linked_metadata(self.descriptor)
+
+    def test_fifo_metadata_is_rejected_without_waiting_for_a_writer(self) -> None:
+        head = self.repo / ".git/worktrees/worktree/HEAD"
+        head.unlink()
+        os.mkfifo(head, 0o600)
+        with self.assertRaisesRegex(RuntimeError, "not a regular file"):
+            linked_metadata(self.descriptor)
+
+    def test_invalid_worktree_pointer_and_head_are_rejected(self) -> None:
+        pointer = self.worktree / ".git"
+        original = pointer.read_text(encoding="utf-8")
+        for invalid in ("invalid\n", "gitdir: relative/worktrees/name\n"):
+            with self.subTest(pointer=invalid):
+                pointer.write_text(invalid, encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    linked_metadata(self.descriptor)
+        pointer.write_text(original, encoding="utf-8")
+        head = self.repo / ".git/worktrees/worktree/HEAD"
+        for invalid in ("0123456789abcdef\n", "ref: refs/heads/../other\n"):
+            with self.subTest(head=invalid):
+                head.write_text(invalid, encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "HEAD"):
+                    linked_metadata(self.descriptor)
+
+    def test_malformed_reference_and_unsafe_common_directory_are_rejected(self) -> None:
+        reference = self.repo / ".git/refs/heads/selected"
+        original = reference.read_text(encoding="utf-8")
+        reference.write_text("not-an-object-id\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "SHA-1 commit"):
+            linked_metadata(self.descriptor)
+        reference.write_text(original, encoding="utf-8")
+        common = self.repo / ".git/worktrees/worktree/commondir"
+        common.write_text("../../elsewhere\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "common directory is not canonical"):
+            linked_metadata(self.descriptor)
+
+    def test_metadata_hardlinks_are_rejected(self) -> None:
+        head = self.repo / ".git/worktrees/worktree/HEAD"
+        os.link(head, self.base / "shared-head")
+        with self.assertRaisesRegex(RuntimeError, "unsafe links"):
+            linked_metadata(self.descriptor)
+
+    def test_large_and_nul_metadata_are_rejected(self) -> None:
+        head = self.repo / ".git/worktrees/worktree/HEAD"
+        for payload in (b"x" * 65537, b"ref: refs/heads/selected\x00"):
+            with self.subTest(length=len(payload)):
+                head.write_bytes(payload)
+                with self.assertRaisesRegex(RuntimeError, "exceeds its bound or is malformed"):
+                    linked_metadata(self.descriptor)
+
+    def test_object_store_depth_and_writable_entries_are_rejected(self) -> None:
+        info = self.repo / ".git/objects/info"
+        directory = info / "nested"
+        directory.mkdir(mode=0o700)
+        directory.chmod(0o770)
+        with self.assertRaisesRegex(RuntimeError, "writable-by-others directory"):
+            linked_metadata(self.descriptor)
+        directory.chmod(0o700)
+        item = directory / "object"
+        item.write_text("fixture", encoding="utf-8")
+        item.chmod(0o660)
+        with self.assertRaisesRegex(RuntimeError, "writable-by-others file"):
+            linked_metadata(self.descriptor)
+        item.unlink()
+        (directory / "another" / "too-deep").mkdir(parents=True, mode=0o700)
+        (directory / "another").chmod(0o700)
+        with self.assertRaisesRegex(RuntimeError, "nesting is unsupported"):
+            linked_metadata(self.descriptor)
+
+    def test_relative_backlink_and_unsafe_branch_are_rejected(self) -> None:
+        worktree_git = self.repo / ".git/worktrees/worktree"
+        backlink = worktree_git / "gitdir"
+        original = backlink.read_text(encoding="utf-8")
+        backlink.write_text("relative/.git\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "backlink is invalid"):
+            linked_metadata(self.descriptor)
+        backlink.write_text(original, encoding="utf-8")
+        (worktree_git / "HEAD").write_text("ref: refs/heads/foo..bar\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "HEAD names an unsafe branch"):
+            linked_metadata(self.descriptor)
+
+    def test_selected_branch_metadata_writable_by_others_is_rejected(self) -> None:
+        (self.repo / ".git/refs/heads/selected").chmod(0o660)
+        with self.assertRaisesRegex(RuntimeError, "metadata is writable by other users"):
+            linked_metadata(self.descriptor)
+
+    def test_checkout_writable_by_others_is_rejected(self) -> None:
+        self.worktree.chmod(0o770)
+        with self.assertRaisesRegex(RuntimeError, "metadata directory is writable by others"):
+            linked_metadata(self.descriptor)
+
+    def test_selected_branch_must_match_durable_binding(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "does not match the authorized branch"):
+            linked_metadata(self.descriptor, "other")
+
+    def test_shallow_repository_is_rejected(self) -> None:
+        (self.repo / ".git/shallow").write_text("\n")
+        with self.assertRaisesRegex(RuntimeError, "shallow object history"):
+            linked_metadata(self.descriptor)
+
+    def test_pointer_to_sibling_worktree_is_rejected(self) -> None:
+        sibling = self.base / "other"
+        self.git("worktree", "add", "-qb", "other", str(sibling))
+        for root, _directories, files in os.walk(self.repo / ".git/worktrees/other"):
+            Path(root).chmod(0o700)
+            for name in files:
+                (Path(root) / name).chmod(0o600)
+        (self.worktree / ".git").write_bytes((sibling / ".git").read_bytes())
+        with self.assertRaisesRegex(RuntimeError, "another checkout"):
+            linked_metadata(self.descriptor)
+
+    def test_publication_fence_blocks_git_ref_update_and_checkout(self) -> None:
+        head = self.git("rev-parse", "selected").strip()
+        sibling = self.git("rev-parse", "sibling").strip()
+        with publication_fence(self.descriptor, "selected", head):
+            update = subprocess.run(  # noqa: S603
+                [
+                    "/usr/bin/git",
+                    "-C",
+                    str(self.worktree),
+                    "update-ref",
+                    "refs/heads/selected",
+                    sibling,
+                ],
+                capture_output=True,
+                check=False,
+            )
+            checkout = subprocess.run(  # noqa: S603
+                ["/usr/bin/git", "-C", str(self.worktree), "checkout", "--detach"],
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(0, update.returncode)
+            self.assertNotEqual(0, checkout.returncode)
+            self.assertEqual(head, self.git("rev-parse", "selected").strip())
+        self.assertFalse((self.repo / ".git/refs/heads/selected.lock").exists())
+        self.assertFalse((self.repo / ".git/worktrees/worktree/HEAD.lock").exists())
+
+    def test_publication_fence_rejects_moved_head_during_acquisition(self) -> None:
+        from tools import linked_git_projection
+
+        head = self.git("rev-parse", "selected").strip()
+        sibling = self.git("rev-parse", "sibling").strip()
+        original = linked_git_projection.linked_metadata
+        calls = 0
+
+        def move_after_first_read(fd: int, branch: str | None = None) -> tuple[str, str, str, int]:
+            nonlocal calls
+            result = original(fd, branch)
+            calls += 1
+            if calls == 1:
+                self.git("update-ref", "refs/heads/selected", sibling)
+                (self.repo / ".git/refs/heads/selected").chmod(0o600)
+            return result
+
+        with (
+            patch.object(
+                linked_git_projection, "linked_metadata", side_effect=move_after_first_read
+            ),
+            self.assertRaisesRegex(RuntimeError, "changed while acquiring"),
+            publication_fence(self.descriptor, "selected", head),
+        ):
+            self.fail("moved commit must not be published")
+        self.assertFalse((self.repo / ".git/refs/heads/selected.lock").exists())
+
+    def test_publication_fence_rejects_existing_lock_and_mismatched_checkpoint(self) -> None:
+        head = self.git("rev-parse", "selected").strip()
+        with (
+            self.assertRaisesRegex(RuntimeError, "differs from the checkpointed commit"),
+            publication_fence(self.descriptor, "selected", "0" * 40),
+        ):
+            self.fail("wrong checkpoint must not be published")
+        lock = self.repo / ".git/refs/heads/selected.lock"
+        lock.write_text("other owner", encoding="utf-8")
+        with (
+            self.assertRaisesRegex(RuntimeError, "verify the owner"),
+            publication_fence(self.descriptor, "selected", head),
+        ):
+            self.fail("another owner must retain the lock")
+        self.assertEqual("other owner", lock.read_text(encoding="utf-8"))
+
+    def test_linked_publication_requires_a_valid_task_checkpoint(self) -> None:
+        from tools.linked_git_projection import prepare_checkpoint
+
+        args = argparse.Namespace(_envelope_git_metadata=True)
+        for checkpoint in (None, "", "bad", "0" * 39):
+            with (
+                self.subTest(checkpoint=checkpoint),
+                self.assertRaisesRegex(RuntimeError, "requires a reviewed task checkpoint"),
+            ):
+                prepare_checkpoint(
+                    args, {"branch": "selected", "checkpoint_commit": checkpoint}, self.worktree
+                )
+        head = self.git("rev-parse", "selected").strip()
+        prepare_checkpoint(args, {"branch": "selected", "checkpoint_commit": head}, self.worktree)
+        self.assertEqual(head, args._envelope_expected_head)
+
+    def test_sandboxed_projection_can_push_selected_branch(self) -> None:
+        import argparse
+
+        from tools.execution_envelope import sandboxed_envelope_command
+
+        remote = self.base / "remote.git"
+        subprocess.run([shutil.which("git") or "", "init", "--bare", "-q", str(remote)], check=True)  # noqa: S603
+        args = argparse.Namespace(
+            command=[
+                "git",
+                "-C",
+                "/worktree/product",
+                "push",
+                "/worktree/state/remote.git",
+                "HEAD:refs/heads/published",
+            ],
+            _envelope_worktree=str(self.worktree),
+            _envelope_worktree_fd=self.descriptor,
+            _envelope_state_root=str(self.base),
+            _envelope_read_scope=[],
+            _envelope_write_scope=["state:remote.git"],
+            _envelope_git_metadata=True,
+        )
+        result = subprocess.run(  # noqa: S603
+            sandboxed_envelope_command(args),
+            pass_fds=(self.descriptor,),
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(0, result.returncode, result.stderr.decode())
+        self.assertEqual(
+            self.git("rev-parse", "selected"),
+            subprocess.check_output(  # noqa: S603
+                [shutil.which("git") or "", f"--git-dir={remote}", "rev-parse", "published"],
+                text=True,
+            ),
+        )
+
+    def test_sandboxed_credential_descriptor_reaches_publication_command(self) -> None:
+        import argparse
+
+        from tools.execution_envelope import sandboxed_envelope_command
+
+        state = self.base / "state"
+        (state / "tools").mkdir(parents=True)
+        shutil.copy2(
+            Path(__file__).resolve().parents[1] / "tools/credential_exec.py",
+            state / "tools/credential_exec.py",
+        )
+        (state / "tools/gh").write_text(
+            '#!/bin/sh\nif [ "$1 $2 $3" = "auth login --with-token" ]; then '
+            'read token; [ "$token" = fixture-token ]; exit; fi\n'
+            '[ "$1" = test-command ] && git -C /worktree/product rev-parse --abbrev-ref HEAD\n',
+            encoding="utf-8",
+        )
+        (state / "tools/gh").chmod(0o755)
+        read_fd, write_fd = os.pipe()
+        try:
+            os.write(write_fd, b"fixture-token\n")
+            os.close(write_fd)
+            write_fd = -1
+            args = argparse.Namespace(
+                command=[
+                    "/worktree/state/tools/credential_exec.py",
+                    "--credential-fd",
+                    str(read_fd),
+                    "gh",
+                    "test-command",
+                ],
+                command_class="git-publication",
+                credential_fd=read_fd,
+                _envelope_network=True,
+                _envelope_worktree=str(self.worktree),
+                _envelope_worktree_fd=self.descriptor,
+                _envelope_state_root=str(state),
+                _envelope_read_scope=["state:tools/gh"],
+                _envelope_write_scope=[],
+                _envelope_git_metadata=True,
+            )
+            command = sandboxed_envelope_command(args)
+            import json
+
+            payload = json.loads(command[4])
+            payload["command"].extend(["--setenv", "PATH", "/worktree/state/tools:/usr/bin"])
+            command[4] = json.dumps(payload)
+            result = subprocess.run(  # noqa: S603
+                command,
+                pass_fds=(self.descriptor, read_fd),
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(0, result.returncode, result.stderr.decode())
+            self.assertEqual(b"selected\n", result.stdout)
+        finally:
+            os.close(read_fd)
+            if write_fd >= 0:
+                os.close(write_fd)
+
+    def test_temporary_projection_removed_when_command_is_interrupted(self) -> None:
+        import argparse
+        import time
+
+        from tools.execution_envelope import sandboxed_envelope_command
+
+        marker = self.base / "started"
+        args = argparse.Namespace(
+            command=["sh", "-c", "touch /worktree/state/started; sleep 30"],
+            _envelope_worktree=str(self.worktree),
+            _envelope_worktree_fd=self.descriptor,
+            _envelope_state_root=str(self.base),
+            _envelope_read_scope=[],
+            _envelope_write_scope=["state:started"],
+            _envelope_git_metadata=True,
+        )
+        marker.touch()
+        initial = marker.stat().st_mtime_ns
+        before = set(Path(gettempdir()).glob(".handoff-git-*"))
+        process = subprocess.Popen(  # noqa: S603
+            sandboxed_envelope_command(args),
+            pass_fds=(self.descriptor,),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if marker.stat().st_mtime_ns != initial:
+                    break
+                if process.poll() is not None:
+                    detail = process.stderr.read() if process.stderr is not None else b""
+                    self.fail(f"sandbox exited before startup: {detail!r}")
+                time.sleep(0.05)
+            else:
+                self.fail("sandbox did not start")
+            process.terminate()
+            process.wait(timeout=10)
+            self.assertEqual(before, set(Path(gettempdir()).glob(".handoff-git-*")))
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+            if process.stderr is not None:
+                process.stderr.close()
+
+    def test_temporary_projection_removed_when_preparation_is_interrupted(self) -> None:
+        import time
+        from unittest.mock import patch
+
+        from tools.linked_git_projection import open_projection
+
+        before = set(Path(gettempdir()).glob(".handoff-git-*"))
+        child = os.fork()
+        if child == 0:
+            try:
+                with patch(
+                    "tools.linked_git_projection.build_projection",
+                    side_effect=lambda *_: time.sleep(30),
+                ):
+                    open_projection(self.descriptor)
+            except SystemExit as error:
+                os._exit(error.code if isinstance(error.code, int) else 1)
+            except BaseException:
+                os._exit(1)
+            os._exit(0)
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if set(Path(gettempdir()).glob(".handoff-git-*")) - before:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("projection preparation did not start")
+            os.kill(child, signal.SIGTERM)
+            _, status = os.waitpid(child, 0)
+            child = 0
+            self.assertEqual(143, os.waitstatus_to_exitcode(status))
+            self.assertEqual(before, set(Path(gettempdir()).glob(".handoff-git-*")))
+        finally:
+            if child:
+                os.kill(child, signal.SIGKILL)
+                os.waitpid(child, 0)
+
+    def test_temporary_projection_removed_after_pack_failure(self) -> None:
+        import resource
+
+        from tools.linked_git_projection import open_projection
+
+        before = set(Path(gettempdir()).glob(".handoff-git-*"))
+        prior = resource.getrlimit(resource.RLIMIT_FSIZE)
+        prior_signal = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        try:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (64, prior[1]))
+            with self.assertRaisesRegex(RuntimeError, "could not build isolated"):
+                open_projection(self.descriptor)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, prior)
+            signal.signal(signal.SIGXFSZ, prior_signal)
+        self.assertEqual(before, set(Path(gettempdir()).glob(".handoff-git-*")))

@@ -5,7 +5,17 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import signal
 import subprocess
+import tempfile
+from contextlib import suppress
+
+if __package__:
+    from . import linked_git_projection
+else:  # pragma: no cover - direct handoffctl execution
+    import linked_git_projection  # type: ignore[import-not-found,no-redef]
 
 
 def run_envelope_subprocess(
@@ -19,6 +29,34 @@ def run_envelope_subprocess(
         pass_fds = [int(args._envelope_worktree_fd)]
         if credential_fd is not None:
             pass_fds.append(int(credential_fd))
+        if getattr(args, "_envelope_linked_projection", False):
+            with (
+                linked_git_projection.publication_fence(
+                    int(args._envelope_worktree_fd),
+                    args._envelope_branch,
+                    args._envelope_expected_head,
+                ),
+                tempfile.TemporaryDirectory(prefix=".handoff-git-parent-") as temporary,
+            ):
+                payload = json.loads(command[4])
+                payload["specification"]["projection_parent"] = temporary
+                scoped_command = list(command)
+                scoped_command[4] = json.dumps(payload)
+                process = subprocess.Popen(  # noqa: S603
+                    scoped_command,
+                    cwd=str(args._envelope_worktree),
+                    stdin=subprocess.DEVNULL,
+                    pass_fds=tuple(pass_fds),
+                    start_new_session=True,
+                )
+                try:
+                    returncode = process.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                    raise
+                return subprocess.CompletedProcess(scoped_command, returncode)
         return subprocess.run(  # noqa: S603
             command,
             cwd=str(args._envelope_worktree),

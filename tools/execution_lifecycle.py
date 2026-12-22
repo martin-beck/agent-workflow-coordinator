@@ -23,6 +23,9 @@ def start(runtime: Any, args: Any, meta: Meta) -> str:
     runtime.require_active_binding_owner(args, meta)
     if not isinstance(meta.get("execution_envelope"), dict):
         raise RuntimeError("execution reservation requires a bound execution envelope")
+    checkpoint = getattr(args, "expected_checkpoint", None)
+    if checkpoint is not None and meta.get("checkpoint_commit") != checkpoint:
+        raise RuntimeError("linked publication checkpoint changed before reservation")
     if runtime.live_execution_reservation(meta) is not None:
         raise RuntimeError("EXECUTION_IN_PROGRESS: bound task already has a live execution")
     if meta.get("execution_reservation") is not None:

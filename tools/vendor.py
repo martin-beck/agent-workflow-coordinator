@@ -43,6 +43,7 @@ SOURCE_FILES: tuple[tuple[str, str], ...] = (
     ("tools/credential_handoff.py", "tools/credential_handoff.py"),
     ("tools/credential_exec.py", "tools/credential_exec.py"),
     ("tools/execution_envelope.py", "tools/execution_envelope.py"),
+    ("tools/linked_git_projection.py", "tools/linked_git_projection.py"),
     ("tools/execution_receipt.py", "tools/execution_receipt.py"),
     ("tools/fast_receipts.py", "tools/fast_receipts.py"),
     ("tools/fast_observation.py", "tools/fast_observation.py"),
