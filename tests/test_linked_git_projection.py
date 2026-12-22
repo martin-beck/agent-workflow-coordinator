@@ -695,6 +695,7 @@ class LinkedProjectionTests(unittest.TestCase):
                 ref_lock.unlink()
 
     def test_command_runner_retains_reservation_and_fence_on_unconfirmed_reap(self) -> None:
+        from contextlib import nullcontext
         from types import SimpleNamespace
 
         from tools import credential_handoff, linked_git_projection, retry_circuit, run_command
@@ -735,6 +736,7 @@ class LinkedProjectionTests(unittest.TestCase):
             al=SimpleNamespace(prepare=lambda *_args: None),
             backend_selection=lambda: {"backend": "sqlite"},
             require_active_owner=lambda *_args: object(),
+            task_execution_locked=lambda *_args, **_kwargs: nullcontext(),
             run_envelope_timeout=lambda *_args: None,
             require_policy_unchanged=lambda *_args: None,
             sandboxed_envelope_command=lambda *_args: command,
@@ -791,6 +793,7 @@ class LinkedProjectionTests(unittest.TestCase):
                 self._assert_helper_death_retains_reservation(phase)
 
     def _assert_helper_death_retains_reservation(self, phase: str) -> None:
+        from contextlib import nullcontext
         from types import SimpleNamespace
 
         from tools import credential_handoff, linked_git_projection, retry_circuit, run_command
@@ -846,6 +849,7 @@ class LinkedProjectionTests(unittest.TestCase):
                 al=SimpleNamespace(prepare=lambda *_args: None),
                 backend_selection=lambda: {"backend": "sqlite"},
                 require_active_owner=lambda *_args: object(),
+                task_execution_locked=lambda *_args, **_kwargs: nullcontext(),
                 run_envelope_timeout=lambda *_args: None,
                 require_policy_unchanged=lambda *_args: None,
                 sandboxed_envelope_command=lambda *_args: command,

@@ -13,6 +13,121 @@ from test_handoffctl import CORE
 
 
 class ConcurrentRunCases(test_handoffctl.HandoffTest):
+    def test_release_waits_for_preflight_and_cannot_inherit_reservation(self) -> None:  # noqa: C901
+        import threading
+
+        path = self.make_task(
+            status="in_progress", owner="worker-a", claim_expires="2099-01-01T00:00:00+00:00"
+        )
+        CORE.CONFIG.parent.mkdir(exist_ok=True)
+        CORE.CONFIG.write_text("{}")
+        prepared = threading.Event()
+        continue_preparation = threading.Event()
+        child_started = threading.Event()
+        continue_child = threading.Event()
+        errors: list[BaseException] = []
+
+        def prepare(*_args: object) -> None:
+            prepared.set()
+            if not continue_preparation.wait(10):
+                raise RuntimeError("test preflight timed out")
+
+        def child(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            child_started.set()
+            if not continue_child.wait(10):
+                raise RuntimeError("test subprocess timed out")
+            return subprocess.CompletedProcess(command, 0)
+
+        def run_command() -> None:
+            try:
+                CORE.cmd_run(argparse.Namespace(task="AR-0001", owner="worker-a", command=["one"]))
+            except BaseException as error:
+                errors.append(error)
+
+        def release() -> None:
+            try:
+                CORE.mutate(
+                    argparse.Namespace(task="AR-0001", owner="worker-a", status="open"),
+                    "release",
+                )
+            except BaseException as error:
+                errors.append(error)
+
+        with (
+            patch.object(CORE.subprocess, "run", side_effect=child),
+            patch.object(CORE.al, "prepare", side_effect=prepare),
+            patch.object(CORE, "commit", return_value=True),
+            patch.object(CORE, "reconcile", return_value=True),
+        ):
+            running = threading.Thread(target=run_command)
+            releasing = threading.Thread(target=release)
+            running.start()
+            try:
+                self.assertTrue(prepared.wait(10))
+                releasing.start()
+                releasing.join(timeout=0.2)
+                self.assertTrue(releasing.is_alive(), "release must wait for preflight")
+                continue_preparation.set()
+                self.assertTrue(child_started.wait(10))
+                releasing.join(timeout=10)
+                self.assertFalse(releasing.is_alive())
+                self.assertEqual(1, len(errors))
+                self.assertIn("RETRY_CIRCUIT_IN_PROGRESS", str(errors[0]))
+            finally:
+                continue_preparation.set()
+                continue_child.set()
+                running.join(timeout=10)
+                if releasing.ident is not None:
+                    releasing.join(timeout=10)
+        self.assertFalse(running.is_alive())
+        self.assertEqual("in_progress", CORE.read_task(path)[0]["status"])
+
+    def test_claim_rejects_legacy_live_unbound_slot(self) -> None:
+        path = self.make_task(status="open")
+        meta, body = CORE.read_task(path)
+        identity = CORE.retry_circuit.normalized_identity("a" * 64, None, [])
+        CORE.retry_circuit.reserve(
+            meta, identity, 3, "b" * 32,
+            "2026-09-08T00:00:00+00:00", "2098-01-01T00:00:00+00:00",
+        )
+        CORE.write_task(path, meta, body)
+        args = argparse.Namespace(task="AR-0001", owner="worker-a", lease_minutes=10)
+        with self.assertRaisesRegex(RuntimeError, "RETRY_CIRCUIT_IN_PROGRESS"):
+            CORE.mutate(args, "claim")
+        self.assertEqual("open", CORE.read_task(path)[0]["status"])
+
+    def test_release_and_pause_reject_live_unbound_slot(self) -> None:
+        path = self.make_task(
+            status="in_progress", owner="worker-a", claim_expires="2099-01-01T00:00:00+00:00"
+        )
+        meta, body = CORE.read_task(path)
+        identity = CORE.retry_circuit.normalized_identity("a" * 64, None, [])
+        CORE.retry_circuit.reserve(
+            meta,
+            identity,
+            3,
+            "b" * 32,
+            "2026-09-08T00:00:00+00:00",
+            "2098-01-01T00:00:00+00:00",
+        )
+        CORE.write_task(path, meta, body)
+        for kind in ("release", "pause"):
+            args = argparse.Namespace(
+                task="AR-0001",
+                owner="worker-a",
+                status="open",
+                note="pause",
+                expected_revision=meta["task_revision"],
+            )
+            with (
+                self.subTest(kind=kind),
+                self.assertRaisesRegex(RuntimeError, "RETRY_CIRCUIT_IN_PROGRESS"),
+            ):
+                CORE.mutate(args, kind)
+        current, _ = CORE.read_task(path)
+        self.assertEqual("worker-a", current["owner"])
+        self.assertEqual("b" * 32, current["retry_circuit"]["reservations"][0]["id"])
+
     def test_git_identity_bound_completion_survives_other_task_revisions(self) -> None:
         path = self.make_task(
             status="in_progress", owner="worker-a", claim_expires="2099-01-01T00:00:00+00:00"

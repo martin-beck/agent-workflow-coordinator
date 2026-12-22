@@ -530,6 +530,26 @@ class RetryCircuitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "live reservation"):
             retry_circuit.reserve(meta, self.identity, 3, "a" * 32, NOW, LATER)
 
+    def test_reservation_rechecks_owner_lease_at_mutation(self) -> None:
+        meta: retry_circuit.Meta = {
+            "id": "AR-0001",
+            "owner": "worker",
+            "status": "in_progress",
+            "claim_expires": NOW,
+            "task_revision": 2,
+        }
+        args = argparse.Namespace(
+            owner="worker",
+            expected_revision=2,
+            retry_circuit_identity=self.identity,
+            retry_window=3,
+            retry_circuit_reservation="a" * 32,
+            retry_circuit_expires_at=LATER,
+        )
+        with self.assertRaisesRegex(RuntimeError, "unexpired owner lease"):
+            retry_circuit.apply_reserve(args, meta, NOW)
+        self.assertNotIn("retry_circuit", meta)
+
     def test_completion_failure_keeps_other_live_reservations(self) -> None:
         meta: retry_circuit.Meta = {
             "id": "AR-0001",

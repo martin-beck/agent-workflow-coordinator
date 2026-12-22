@@ -197,6 +197,8 @@ derived from the command timeout, and is resolved after the child exits. If a ch
 or result recording fails, a later unbound launch retires only elapsed slots and retains a concise
 `abandoned` expiry record before admitting a replacement. This avoids permanent capacity loss
 without clearing a live slot or changing bound execution-envelope fence/result/finish ordering.
+Release, pause, and expired-claim recovery refuse to change ownership while any unbound slot is
+live. A launch rechecks the owner lease when its slot is committed, not only during preflight.
 
 ## Binding failures
 

@@ -2391,6 +2391,7 @@ def apply_claim(args: argparse.Namespace, meta: Meta, tasks: list[Task]) -> str:
         raise RuntimeError("lease must be positive")
     if meta.get("status") != "open":
         raise RuntimeError(f"{args.task} is not open")
+    retry_circuit.require_no_live_reservation(meta, now())
     require_role_admission(str(args.owner))
     pending = [item for item in meta.get("depends_on", []) if not dependency_satisfied(item, tasks)]
     if pending:
@@ -2497,6 +2498,7 @@ def apply_pause(args: argparse.Namespace, meta: Meta) -> str:
         raise RuntimeError(f"{args.task} is owned by {meta.get('owner') or 'nobody'}")
     require_role_admission(str(args.owner))
     require_no_execution_reservation(meta)
+    retry_circuit.require_no_live_reservation(meta, now())
     if args.expected_revision != meta["task_revision"]:
         raise RuntimeError(
             f"stale revision: expected {args.expected_revision}, current {meta['task_revision']}"
@@ -2905,8 +2907,9 @@ def require_owned_change_admission(
     if meta.get("owner") != args.owner:
         raise RuntimeError(f"{args.task} is owned by {meta.get('owner') or 'nobody'}")
     require_update_role_admission(kind, str(args.owner))
-    if kind in {"release", "pause"}:
+    if kind == "release":
         require_no_execution_reservation(meta)
+        retry_circuit.require_no_live_reservation(meta, now())
     if kind in {"heartbeat", "update"} and meta.get("execution_reservation") is not None:
         raise RuntimeError("EXECUTION_IN_PROGRESS: use the bound command completion path")
     require_release_admission(kind, getattr(args, "status", None), meta, tasks, policy)
@@ -3364,6 +3367,7 @@ def commit_persisted_mutation(
 
 def mutate(args: argparse.Namespace, kind: str, policy: EvidencePolicy | None = None) -> str | None:
     if kind not in {
+        "claim",
         "release",
         "pause",
         "recover-expired",
@@ -4296,14 +4300,16 @@ def append_command_result(
     timed_out: bool,
     reservation_id: str | None = None,
 ) -> None:
-    selected_backend = (
-        mutating_sqlite_backend()
-        if backend_selection()["backend"] == "sqlite"
-        else storage_backend()
-    )
-    command_results.append_backend(
-        selected_backend, now, task_id, owner, command_hash, returncode, timed_out, reservation_id
-    )
+    with locked(phase="command_result_journal") as common_guard:
+        selected_backend = (
+            mutating_sqlite_backend(common_guard)
+            if backend_selection()["backend"] == "sqlite"
+            else storage_backend()
+        )
+        command_results.append_backend(
+            selected_backend, now, task_id, owner, command_hash, returncode, timed_out,
+            reservation_id,
+        )
 
 
 class _RunRuntime:

@@ -2510,6 +2510,141 @@ class SQLiteStorageTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "already uses"):
             CORE.cmd_migrate(argparse.Namespace(to="git"))
 
+    def test_command_journal_waits_for_git_to_sqlite_selector_switch(self) -> None:
+        import threading
+
+        self.configure_core()
+        self.write_git_tasks([task("AR-0001")])
+        reached_snapshot = threading.Event()
+        release_snapshot = threading.Event()
+        journal_started = threading.Event()
+        outcomes: list[BaseException] = []
+        original = CORE.legacy_command_results
+
+        def snapshot() -> list[dict[str, Any]]:
+            records = cast(list[dict[str, Any]], original())
+            reached_snapshot.set()
+            if not release_snapshot.wait(15):
+                raise RuntimeError("test timed out waiting for migration release")
+            return records
+
+        def migrate() -> None:
+            try:
+                CORE.cmd_migrate(argparse.Namespace(to="sqlite"))
+            except BaseException as error:
+                outcomes.append(error)
+
+        def journal() -> None:
+            journal_started.set()
+            try:
+                CORE.append_command_result("AR-0001", "worker", "a" * 64, 0, False, "b" * 32)
+            except BaseException as error:
+                outcomes.append(error)
+
+        def fixture_sqlite_backend(guard: Any) -> SQLiteBackend:
+            guard.assert_owned()
+            return SQLiteBackend(self.database, BINDING, self.tasks)
+
+        completed = subprocess.CompletedProcess([], 0, "b" * 40 + "\n", "")
+        with (
+            patch.object(CORE, "sync_replica_before_write"),
+            patch.object(CORE, "run", return_value=completed),
+            patch.object(CORE, "legacy_command_results", side_effect=snapshot),
+            patch.object(CORE, "mutating_sqlite_backend", side_effect=fixture_sqlite_backend),
+            patch("builtins.print"),
+        ):
+            migration = threading.Thread(target=migrate)
+            writer = threading.Thread(target=journal)
+            migration.start()
+            try:
+                self.assertTrue(reached_snapshot.wait(15))
+                writer.start()
+                self.assertTrue(journal_started.wait(15))
+                writer.join(timeout=0.2)
+                self.assertTrue(writer.is_alive(), "journal must wait for migration")
+            finally:
+                release_snapshot.set()
+                migration.join(timeout=20)
+                if writer.ident is not None:
+                    writer.join(timeout=20)
+        self.assertFalse(migration.is_alive())
+        self.assertFalse(writer.is_alive())
+        self.assertEqual([], outcomes)
+        self.assertEqual("sqlite", CORE.backend_selection()["backend"])
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(
+                [("b" * 32,)],
+                connection.execute(
+                    "SELECT reservation_id FROM command_result_reservations"
+                ).fetchall(),
+            )
+        self.assertEqual([], CORE.legacy_command_results())
+
+    def test_command_journal_follows_sqlite_to_git_selector_switch(self) -> None:
+        import threading
+
+        self.configure_core()
+        self.write_git_tasks([task("AR-0001")])
+        completed = subprocess.CompletedProcess([], 0, "b" * 40 + "\n", "")
+        with (
+            patch.object(CORE, "sync_replica_before_write"),
+            patch.object(CORE, "run", return_value=completed),
+            patch("builtins.print"),
+        ):
+            CORE.cmd_migrate(argparse.Namespace(to="sqlite"))
+        reached_switch = threading.Event()
+        release_switch = threading.Event()
+        journal_started = threading.Event()
+        outcomes: list[BaseException] = []
+        original_atomic = CORE.atomic
+
+        def delayed_atomic(path: Path, text: str) -> None:
+            if path == CORE.BACKEND_CONFIG:
+                reached_switch.set()
+                if not release_switch.wait(15):
+                    raise RuntimeError("test timed out waiting for selector release")
+            original_atomic(path, text)
+
+        def migrate() -> None:
+            try:
+                CORE.cmd_migrate(argparse.Namespace(to="git"))
+            except BaseException as error:
+                outcomes.append(error)
+
+        def journal() -> None:
+            journal_started.set()
+            try:
+                CORE.append_command_result("AR-0001", "worker", "a" * 64, 0, False, "b" * 32)
+            except BaseException as error:
+                outcomes.append(error)
+
+        sqlite_backend = SQLiteBackend(self.database, BINDING, self.tasks)
+        sqlite_backend.mutation_scope = lambda: CORE.locked()
+        with (
+            patch.object(CORE, "atomic", side_effect=delayed_atomic),
+            patch.object(CORE, "mutating_sqlite_backend", return_value=sqlite_backend),
+            patch("builtins.print"),
+        ):
+            migration = threading.Thread(target=migrate)
+            writer = threading.Thread(target=journal)
+            migration.start()
+            try:
+                self.assertTrue(reached_switch.wait(15))
+                writer.start()
+                self.assertTrue(journal_started.wait(15))
+                writer.join(timeout=0.2)
+                self.assertTrue(writer.is_alive(), "journal must wait for migration")
+            finally:
+                release_switch.set()
+                migration.join(timeout=20)
+                if writer.ident is not None:
+                    writer.join(timeout=20)
+        self.assertFalse(migration.is_alive())
+        self.assertFalse(writer.is_alive())
+        self.assertEqual([], outcomes)
+        self.assertEqual("git", CORE.backend_selection()["backend"])
+        self.assertEqual("b" * 32, CORE.legacy_command_results()[0]["reservation_id"])
+
     def test_additive_policy_migrates_and_policy_removal_or_race_is_atomic(self) -> None:
         self.configure_core()
         payload = self.enable_additive_policy()

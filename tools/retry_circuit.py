@@ -707,6 +707,10 @@ def apply(args: argparse.Namespace, meta: Meta, recorded_at: str) -> str:
 def apply_reserve(args: argparse.Namespace, meta: Meta, recorded_at: str) -> str:
     if meta.get("owner") != args.owner or meta.get("status") != "in_progress":
         raise RuntimeError("retry circuit reservation requires the active task owner")
+    if _timestamp(meta.get("claim_expires"), "owner lease") <= _timestamp(
+        recorded_at, "reservation timestamp"
+    ):
+        raise RuntimeError("retry circuit reservation requires an unexpired owner lease")
     if args.expected_revision != meta.get("task_revision"):
         raise RuntimeError("retry circuit reservation requires the current task revision")
     return reserve(
