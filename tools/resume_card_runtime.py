@@ -85,17 +85,43 @@ def snapshot_errors(
     return sorted(set(errors))
 
 
+def sqlite_snapshot(coordinator: Any, backend: Any) -> tuple[Any, Any]:
+    """Validate bounded renderability from one authoritative SQLite snapshot."""
+    tasks, events, sessions, *_ = backend.load_projection_snapshot()
+    for path, meta, body in tasks:
+        try:
+            coordinator.private_history.sqlite_task_projection(
+                meta, body, events.get(str(meta["id"]))
+            )
+        except RuntimeError as error:
+            raise RuntimeError(f"{path.name}: {error}") from error
+    return tasks, sessions
+
+
 def dispatch(args: Any, coordinator: Any) -> int:
     """Render a validated card from one artifact-free read-only snapshot."""
 
     def render() -> str:
         policy = coordinator.evidence_policy(coordinator.ROOT)
-        tasks = coordinator.all_tasks()
+        backend = coordinator.storage_backend()
+        if isinstance(backend, coordinator.SQLiteBackend):
+            tasks, _ = sqlite_snapshot(coordinator, backend)
+
+            def projection_errors(path: Path, meta: Meta, body: str, privacy: Any) -> list[str]:
+                return cast(
+                    list[str],
+                    coordinator.resume_card.projection_errors(
+                        path, meta, body, privacy, check_size=False
+                    ),
+                )
+        else:
+            tasks = coordinator.all_tasks()
+            projection_errors = coordinator.resume_card.projection_errors
         errors = snapshot_errors(
             tasks,
             policy,
             basic_task_errors=coordinator.basic_task_errors,
-            projection_errors=coordinator.resume_card.projection_errors,
+            projection_errors=projection_errors,
             private_text_errors=coordinator.private_text_errors,
             evidence_errors=coordinator.resume_card._evidence,
             graph_errors=coordinator.graph_errors,

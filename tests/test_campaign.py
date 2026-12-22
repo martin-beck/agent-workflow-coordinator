@@ -296,6 +296,7 @@ class CampaignTests(unittest.TestCase):
                 return loaded
 
         class Coordinator:
+            SQLiteBackend = type("UnusedSQLiteBackend", (), {})
             ROOT = Path("/state")
             LOCK_TIMEOUT_SECONDS = 1.0
             LOCK_POLL_SECONDS = 0.01

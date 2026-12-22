@@ -61,6 +61,8 @@ def projection_errors(
     task: Meta,
     body: str,
     private_text_errors: Callable[[Path, str], list[str]],
+    *,
+    check_size: bool = True,
 ) -> list[str]:
     """Reject unsafe or overlarge authority text before a card can expose it."""
     errors: list[str] = []
@@ -74,7 +76,7 @@ def projection_errors(
         if isinstance(value, str) and len(value.encode("utf-8")) > maximum:
             errors.append(f"{task.get('id', path.stem)}: {field} exceeds {maximum} bytes")
     authority_text = json.dumps(task, sort_keys=True, separators=(",", ":")) + "\n" + body
-    if len(authority_text.encode("utf-8")) > 200000:
+    if check_size and len(authority_text.encode("utf-8")) > 200000:
         errors.append(f"{path.name}: projected authority exceeds 200 KiB")
     errors.extend(private_text_errors(path, authority_text))
     try:

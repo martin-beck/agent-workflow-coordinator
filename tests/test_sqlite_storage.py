@@ -8,6 +8,7 @@ import ast
 import hashlib
 import importlib.util
 import inspect
+import io
 import json
 import multiprocessing
 import os
@@ -18,7 +19,7 @@ import sys
 import time
 import unittest
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal, cast
@@ -303,6 +304,52 @@ def binding_recovery_args(**changes: object) -> argparse.Namespace:
 
 
 class SQLiteStorageTest(unittest.TestCase):
+    def test_sqlite_read_views_bound_history_and_check_full_authority(self) -> None:
+        from tools import campaign_runtime, resume_card_runtime
+
+        self.configure_core(backend="sqlite")
+        path, meta, _ = task("AR-0001")
+        backend = self.create([(path, meta, "# Description\n")])
+        for revision in range(1, 251):
+            at = "2026-09-08T00:00:00Z"
+            note = f"event {revision} " + "x" * 1000
+            backend.mutate(
+                "AR-0001",
+                revision,
+                "update",
+                at,
+                lambda _meta, tasks: (note, CORE._transition_note(tasks[0][2], note, at)),  # noqa: B023
+            )
+        self.assertGreater(len(backend.load_tasks()[0][2].encode()), 200000)
+        args = argparse.Namespace(task="AR-0001", json=True, observed_at=None)
+        with patch.object(CORE, "config", return_value={"projects_root": str(self.root)}):
+            for dispatch in (resume_card_runtime.dispatch, campaign_runtime.dispatch):
+                first, second = io.StringIO(), io.StringIO()
+                with redirect_stdout(first):
+                    dispatch(args, CORE)
+                with redirect_stdout(second):
+                    dispatch(args, CORE)
+                self.assertEqual(json.loads(first.getvalue()), json.loads(second.getvalue()))
+            original_body = backend.load_tasks()[0][2]
+            with closing(sqlite3.connect(self.database)) as connection:
+                connection.execute(
+                    "UPDATE tasks SET body=? WHERE id=?",
+                    ("# /" + "home/person/private\n" + original_body, "AR-0001"),
+                )
+                connection.commit()
+            for dispatch in (resume_card_runtime.dispatch, campaign_runtime.dispatch):
+                with self.assertRaisesRegex(RuntimeError, "private|home"):
+                    dispatch(args, CORE)
+            with closing(sqlite3.connect(self.database)) as connection:
+                connection.execute(
+                    "UPDATE tasks SET body=? WHERE id=?",
+                    ("# " + "x" * 200001, "AR-0001"),
+                )
+                connection.commit()
+            for dispatch in (resume_card_runtime.dispatch, campaign_runtime.dispatch):
+                with self.assertRaisesRegex(RuntimeError, "description or metadata"):
+                    dispatch(args, CORE)
+
     def test_projection_preserves_timestamped_description_with_verified_history(self) -> None:
         from tools.private_history import sqlite_task_projection
 
