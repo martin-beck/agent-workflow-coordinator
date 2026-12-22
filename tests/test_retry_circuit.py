@@ -894,6 +894,39 @@ class RetryCircuitTests(unittest.TestCase):
         self.assertEqual("b" * 32, runtime.meta["retry_circuit"]["reservations"][0]["id"])
         self.assertNotIn("retry-circuit-complete", runtime.calls)
 
+    def test_identity_validation_rejects_malformed_inputs(self) -> None:
+        invalid: tuple[tuple[str, str | None, list[str]], ...] = (
+            ("bad", None, []),
+            ("a" * 64, "unknown", []),
+            ("a" * 64, "read", ["../escape"]),
+            ("a" * 64, "read", ["/absolute"]),
+            ("a" * 64, "read", ["bad\x00path"]),
+        )
+        for digest, command_class, scope in invalid:
+            with (
+                self.subTest(digest=digest, command_class=command_class, scope=scope),
+                self.assertRaises(ValueError),
+            ):
+                retry_circuit.normalized_identity(digest, command_class, scope)
+
+    def test_reservation_rejects_invalid_id_and_expiry(self) -> None:
+        for reservation, expires in (("bad", LATER), ("b" * 32, NOW)):
+            with (
+                self.subTest(reservation=reservation, expires=expires),
+                self.assertRaises(ValueError),
+            ):
+                retry_circuit.reserve(self.meta, self.identity, 3, reservation, NOW, expires)
+
+    def test_bound_journal_failure_reports_unknown_without_finish(self) -> None:
+        runtime = BoundRunRuntime()
+        args = argparse.Namespace(task="AR-0001", owner="worker", command=["effect"])
+        with (
+            patch.object(runtime, "append_command_result", side_effect=OSError("disk failed")),
+            self.assertRaisesRegex(RuntimeError, "EXECUTION_RESULT_UNKNOWN"),
+        ):
+            run_command.cmd_run(runtime, args)
+        self.assertEqual(["execution-result"], runtime.calls)
+
     def test_autonomy_accounting_failure_preserves_command_journal(self) -> None:
         runtime = FailingRunRuntime()
 

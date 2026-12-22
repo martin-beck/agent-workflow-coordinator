@@ -34,7 +34,7 @@ class ObservationCore:
     def project_scan(self) -> dict[str, object]:
         self.scan_count += 1
         self.scan_started.set()
-        if not self.release_scan.wait(2):
+        if not self.release_scan.wait(10):
             raise RuntimeError("test scan release timed out")
         return {
             "remote_main": "a" * 40,
@@ -114,6 +114,15 @@ class FastObservationTests(unittest.TestCase):
         core = ObservationCore()
         cache = ObservationCache()
         outcome: list[Any] = []
+        all_waiting = threading.Event()
+        waiting_threads: set[int] = set()
+        original_wait = cache._condition.wait
+
+        def capture_wait(timeout: float | None = None) -> bool:
+            waiting_threads.add(threading.get_ident())
+            if len(waiting_threads) == 15:
+                all_waiting.set()
+            return original_wait(timeout)
 
         def observe() -> None:
             try:
@@ -121,15 +130,18 @@ class FastObservationTests(unittest.TestCase):
             except RuntimeError as error:
                 outcome.append(error)
 
-        workers = [threading.Thread(target=observe) for _ in range(16)]
-        for worker in workers:
-            worker.start()
-        self.assertTrue(core.scan_started.wait(1))
-        time.sleep(0.02)
-        core.configuration["product_worktree"] = "changed-product"
-        core.release_scan.set()
-        for worker in workers:
-            worker.join(2)
+        with patch.object(cache._condition, "wait", side_effect=capture_wait):
+            workers = [threading.Thread(target=observe) for _ in range(16)]
+            for worker in workers:
+                worker.start()
+            try:
+                self.assertTrue(core.scan_started.wait(5))
+                self.assertTrue(all_waiting.wait(5))
+                core.configuration["product_worktree"] = "changed-product"
+            finally:
+                core.release_scan.set()
+                for worker in workers:
+                    worker.join(10)
         self.assertEqual(16, len(outcome))
         self.assertTrue(all(isinstance(item, RuntimeError) for item in outcome))
         self.assertTrue(all("OBSERVATION_INPUT_CHANGED" in str(item) for item in outcome))
