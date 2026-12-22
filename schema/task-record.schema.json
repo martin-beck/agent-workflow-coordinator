@@ -310,6 +310,22 @@
                             "cause": {"const": "expired"}
                         }
                     }
+                },
+                "completions": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["id", "identity", "owner", "returncode", "classification"],
+                        "properties": {
+                            "id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                            "identity": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                            "owner": {"type": "string", "minLength": 1},
+                            "returncode": {"type": "integer"},
+                            "classification": {"enum": ["EXIT", "SUBPROCESS_TIMEOUT"]}
+                        }
+                    }
                 }
             }
         },

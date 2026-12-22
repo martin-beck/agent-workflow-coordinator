@@ -80,6 +80,7 @@ _AUTHORITY_TABLES = {
         "classification",
         "recorded_at",
     ),
+    "command_result_reservations": ("result_sequence", "reservation_id"),
     "migrations": (
         "sequence",
         "source_backend",
@@ -130,6 +131,7 @@ _AUTHORITY_ORDER = {
     "dependencies": "task_id,dependency_id",
     "events": "sequence",
     "command_results": "sequence",
+    "command_result_reservations": "result_sequence",
     "migrations": "sequence",
     "checkpoints": "name",
     "execution_envelopes": "execution_id",
@@ -548,8 +550,13 @@ def _authority_rows(connection: sqlite3.Connection) -> dict[str, object]:
         )
     }
     optional_execution_tables = {"execution_envelopes", "execution_results"}
-    required_tables = set(_AUTHORITY_TABLES) - {"sqlite_sequence"} - optional_execution_tables
-    if tables != required_tables and tables != required_tables | optional_execution_tables:
+    optional_tables = optional_execution_tables | {"command_result_reservations"}
+    required_tables = set(_AUTHORITY_TABLES) - {"sqlite_sequence"} - optional_tables
+    if (
+        not required_tables <= tables
+        or not tables <= required_tables | optional_tables
+        or bool(tables & optional_execution_tables) != (optional_execution_tables <= tables)
+    ):
         raise AuthorityError("SQLite authority schema is invalid")
     result: dict[str, object] = {"schema": schema}
     for table, columns in _AUTHORITY_TABLES.items():

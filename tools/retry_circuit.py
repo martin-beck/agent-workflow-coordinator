@@ -23,6 +23,7 @@ MAX_WINDOW = 16
 MAX_ATTEMPTS = 64
 MAX_RECOVERIES = 32
 MAX_ABANDONED = 64
+MAX_COMPLETIONS = 64
 TASK = re.compile(r"^AR-[0-9]{4}$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 COMMAND_DIGEST = re.compile(r"^[0-9a-f]{64}$")
@@ -289,14 +290,15 @@ def _validate_abandoned(value: object) -> None:
 
 
 def _collections(value: object) -> Meta:
-    if not isinstance(value, dict) or set(value) != {
+    required = {
         "schema_version",
         "attempts",
         "recoveries",
         "hold",
         "reservations",
         "abandoned",
-    }:
+    }
+    if not isinstance(value, dict) or set(value) not in (required, required | {"completions"}):
         raise ValueError("retry circuit fields are not exact")
     if value.get("schema_version") != SCHEMA_VERSION:
         raise ValueError("retry circuit schema is unsupported")
@@ -322,9 +324,33 @@ def _validated_collections(
     recoveries = _bounded_list(recoveries, MAX_RECOVERIES, "retry circuit recoveries are invalid")
     reservations = _bounded_list(reservations, MAX_WINDOW, "retry circuit reservations are invalid")
     abandoned = _bounded_list(abandoned, MAX_ABANDONED, "retry circuit abandoned slots are invalid")
-    if not attempts and not reservations and not abandoned:
+    if not attempts and not reservations and not abandoned and not value.get("completions"):
         raise ValueError("retry circuit attempts are invalid")
     return value, attempts, recoveries, hold, reservations, abandoned
+
+
+def _validate_completions(value: Meta, identifiers: list[str]) -> None:
+    completions = _bounded_list(
+        value.get("completions", []), MAX_COMPLETIONS, "retry circuit completions are invalid"
+    )
+    completion_ids = []
+    for item in completions:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"id", "identity", "owner", "returncode", "classification"}
+            or not RESERVATION.fullmatch(str(item.get("id", "")))
+            or not DIGEST.fullmatch(str(item.get("identity", "")))
+            or not isinstance(item.get("owner"), str)
+            or not item["owner"]
+            or type(item.get("returncode")) is not int
+            or item.get("classification") not in {"EXIT", "SUBPROCESS_TIMEOUT"}
+        ):
+            raise ValueError("retry circuit completion is invalid")
+        completion_ids.append(item["id"])
+    if len(completion_ids) != len(set(completion_ids)):
+        raise ValueError("retry circuit completions are duplicated")
+    if set(completion_ids) & set(identifiers):
+        raise ValueError("retry circuit completion still has a live reservation")
 
 
 def validate(value: object) -> Meta:
@@ -343,6 +369,7 @@ def validate(value: object) -> Meta:
         raise ValueError("retry circuit reservations are duplicated")
     for item in abandoned:
         _validate_abandoned(item)
+    _validate_completions(value, identifiers)
     return value
 
 
@@ -361,16 +388,6 @@ def _state(meta: Meta) -> Meta:
     value = meta.get("retry_circuit")
     if value is None:
         return empty()
-    if (
-        isinstance(value, dict)
-        and value.get("schema_version") == SCHEMA_VERSION
-        and value.get("attempts") == []
-        and value.get("recoveries") == []
-        and value.get("hold") is None
-        and value.get("reservations") == []
-        and value.get("abandoned") == []
-    ):
-        return dict(value)
     return dict(validate(value))
 
 
@@ -423,13 +440,17 @@ def record_failure(
     failure: str,
     window: int,
     recorded_at: str,
+    *,
+    reserved_progress: str | None = None,
 ) -> str:
     """Append a failure and open the circuit exactly at the bounded threshold."""
     if failure not in FAILURES or not DIGEST.fullmatch(identity) or not recorded_at:
         raise ValueError("retry circuit failure input is invalid")
     threshold = _window(window)
     state = _state(meta)
-    progress = progress_digest(meta)
+    progress = reserved_progress if reserved_progress is not None else progress_digest(meta)
+    if not DIGEST.fullmatch(progress):
+        raise ValueError("retry circuit reserved progress is invalid")
     previous = _active_attempts(state, identity, progress)
     if previous and int(previous[-1]["window"]) != threshold:
         raise RuntimeError("retry circuit window changed within an active attempt series")
@@ -445,7 +466,7 @@ def record_failure(
         },
     ][-MAX_ATTEMPTS:]
     count = len(previous) + 1
-    if count >= threshold:
+    if count >= threshold and progress == progress_digest(meta):
         state["hold"] = {
             "identity": identity,
             "attempts": threshold,
@@ -519,12 +540,105 @@ def resolve(
     state["reservations"] = [item for item in state["reservations"] if item["id"] != reservation_id]
     meta["retry_circuit"] = state
     if failure is None:
-        if not state["attempts"]:
+        if not state["attempts"] and not state.get("completions"):
             meta.pop("retry_circuit")
         else:
             validate(state)
         return "Released retry circuit launch slot."
     return record_failure(meta, identity, failure, int(selected["window"]), recorded_at)
+
+
+def _resolve_completion(
+    meta: Meta, identity: str, reservation_id: str, failure: str | None, recorded_at: str
+) -> None:
+    state = _state(meta)
+    selected = next((item for item in state["reservations"] if item["id"] == reservation_id), None)
+    if selected is None or selected["identity"] != identity:
+        raise RuntimeError("retry circuit reservation is not current")
+    state["reservations"] = [item for item in state["reservations"] if item["id"] != reservation_id]
+    if (
+        not state["attempts"]
+        and not state["reservations"]
+        and not state["abandoned"]
+        and not state.get("completions")
+    ):
+        meta.pop("retry_circuit", None)
+    else:
+        meta["retry_circuit"] = state
+    if failure is not None:
+        record_failure(
+            meta,
+            identity,
+            failure,
+            int(selected["window"]),
+            recorded_at,
+            reserved_progress=str(selected["progress_digest"]),
+        )
+
+
+def completion_record(args: argparse.Namespace) -> Meta:
+    if type(args.autonomy_returncode) is not int or args.retry_circuit_classification not in {
+        "EXIT",
+        "SUBPROCESS_TIMEOUT",
+    }:
+        raise RuntimeError("retry circuit completion result is invalid")
+    failure = (
+        (
+            "SUBPROCESS_TIMEOUT"
+            if args.retry_circuit_classification == "SUBPROCESS_TIMEOUT"
+            else "RETRYABLE"
+            if args.autonomy_returncode == 75
+            else "EXIT"
+        )
+        if args.autonomy_returncode
+        else None
+    )
+    if args.retry_circuit_failure != failure:
+        raise RuntimeError("retry circuit completion classification does not match its result")
+    if (
+        args.retry_circuit_classification == "SUBPROCESS_TIMEOUT"
+        and args.autonomy_returncode != 124
+    ):
+        raise RuntimeError("retry circuit timeout has an invalid return code")
+    return {
+        "id": args.retry_circuit_reservation,
+        "identity": args.retry_circuit_identity,
+        "owner": args.owner,
+        "returncode": args.autonomy_returncode,
+        "classification": args.retry_circuit_classification,
+    }
+
+
+def completion(args: argparse.Namespace, meta: Meta, recorded_at: str) -> str:
+    """Resolve one exact live slot and persist its result in the same transition."""
+    state = _state(meta)
+    record = completion_record(args)
+    if meta.get("owner") != args.owner or meta.get("status") != "in_progress":
+        raise RuntimeError("retry circuit completion requires the active task owner")
+    previous = next(
+        (item for item in state.get("completions", []) if item["id"] == record["id"]), None
+    )
+    if previous is not None:
+        if previous != record:
+            raise RuntimeError("retry circuit completion conflicts with its recorded result")
+        return "already recorded"
+    if _timestamp(meta.get("claim_expires"), "owner lease") <= _timestamp(
+        recorded_at, "completion timestamp"
+    ):
+        raise RuntimeError("retry circuit completion requires an unexpired owner lease")
+    selected = next((item for item in state["reservations"] if item["id"] == record["id"]), None)
+    if selected is None or selected["identity"] != record["identity"]:
+        raise RuntimeError("retry circuit reservation is not current")
+    if _expired(selected, recorded_at):
+        raise RuntimeError("retry circuit reservation has expired")
+    _resolve_completion(
+        meta, record["identity"], record["id"], args.retry_circuit_failure, recorded_at
+    )
+    state = _state(meta)
+    state["completions"] = [*state.get("completions", []), record][-MAX_COMPLETIONS:]
+    validate(state)
+    meta["retry_circuit"] = state
+    return "Recorded command completion and resolved its retry reservation."
 
 
 def resolution_revision(meta: Meta, identity: str, reservation_id: str) -> int:

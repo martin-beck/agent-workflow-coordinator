@@ -117,6 +117,7 @@ SOURCE_FILES: tuple[tuple[str, str], ...] = (
     ("tools/formal_receipt.py", "tools/formal_receipt.py"),
     ("tools/vendor.py", "tools/handoffctl_vendor.py"),
     ("tests/test_handoffctl.py", "tests/test_handoffctl.py"),
+    ("tests/test_concurrent_run_git.py", "tests/test_concurrent_run_git.py"),
     ("tests/test_dependency_edit.py", "tests/test_dependency_edit.py"),
     ("tools/dependency_edit.py", "tools/dependency_edit.py"),
     ("tools/legacy_acceptance_repair.py", "tools/legacy_acceptance_repair.py"),

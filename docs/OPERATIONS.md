@@ -110,7 +110,17 @@ from the bound state repository remain valid for coordinator/state commands. Git
 additionally require runtime configuration. The privacy-safe task/owner/argv-digest/exit record is committed to SQLite or fsynced to the Git
 backend's `.runtime/command-results.jsonl` immediately after execution and before any fallible task,
 Git, GitHub or reconciliation work. The task update is committed before live reconciliation. The
-recorded digest covers argv, not output or environment.
+recorded digest covers argv, not output or environment. An unbound run then atomically resolves its
+exact live retry reservation and records a bounded completion receipt and autonomy accounting.
+Unbound command-result records include the reservation ID; in SQLite it is stored in
+`command_result_reservations` joined to `command_results` by result sequence. This distinguishes
+simultaneous executions with identical argv. The journal and task receipt are separate durable
+transactions; after interruption, a journal entry without a receipt needs operator reconciliation,
+not repetition of the external command. Other task revisions do not invalidate that receipt;
+an expired owner claim or reservation does. The
+receipt history retains the most recent 64 completions, so idempotent retry is bounded to that
+history. If a completion or later projection fails, inspect the journal and task receipt before any
+recovery; never rerun the external command just to retry its bookkeeping.
 
 ## Durable failure semantics
 
@@ -242,7 +252,9 @@ bodies, privacy-safe command results and source commit checkpoint are imported a
 migration is accepted, original
 files remain usable; `migrate --to git` explicitly exports current SQLite state and switches
 authority back. The equivalence check includes task metadata, hierarchy edges, session snapshots,
-and checkpoints. Directives remain in their tracked Git journal and are validated by `doctor`;
+and checkpoints. SQLite-to-Git migration refuses to proceed when SQLite contains identity-bound
+command-result records because their export is not yet implemented; retain the SQLite authority.
+Directives remain in their tracked Git journal and are validated by `doctor`;
 their command path remains Git-authority-only until a separately reviewed SQLite directive backend
 exists. Never edit the selector to perform migration.
 

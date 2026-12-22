@@ -2171,6 +2171,210 @@ class SQLiteStorageTest(unittest.TestCase):
         )
         connection.close()
 
+    def test_identity_bound_completion_uses_current_transaction_revision(self) -> None:
+        from tools import retry_circuit
+
+        identity = retry_circuit.normalized_identity("a" * 64, None, [])
+        active = task(
+            "AR-0001",
+            status="in_progress",
+            owner="worker",
+            claim_expires="2099-01-01T00:00:00+00:00",
+        )
+        for reservation in ("1" * 32, "2" * 32):
+            retry_circuit.reserve(
+                active[1],
+                identity,
+                3,
+                reservation,
+                "2026-09-08T00:00:00+00:00",
+                "2098-01-01T00:00:00+00:00",
+            )
+            active[1]["task_revision"] += 1
+        backend = self.create([active])
+        for reservation, code in (("1" * 32, 0), ("2" * 32, 1)):
+            args = argparse.Namespace(
+                retry_circuit_reservation=reservation,
+                retry_circuit_identity=identity,
+                owner="worker",
+                autonomy_returncode=code,
+                retry_circuit_classification="EXIT",
+                retry_circuit_failure="EXIT" if code else None,
+            )
+
+            def finish(
+                meta: dict[str, Any], _tasks: list[Any], result: argparse.Namespace = args
+            ) -> tuple[str, str]:
+                return retry_circuit.completion(
+                    result, meta, "2026-09-08T00:01:00+00:00"
+                ), "# Test\n"
+
+            backend.mutate(
+                "AR-0001", None, "retry-circuit-complete", "2026-09-08T00:01:00+00:00", finish
+            )
+        result = backend.load_tasks()[0][1]
+        self.assertEqual(5, result["task_revision"])
+        self.assertEqual(2, len(result["retry_circuit"]["completions"]))
+        self.assertEqual([], result["retry_circuit"]["reservations"])
+
+        class AlreadyRecordedError(Exception):
+            pass
+
+        def replay(meta: dict[str, Any], _tasks: list[Any]) -> tuple[str, str]:
+            if (
+                retry_circuit.completion(args, meta, "2026-09-08T00:01:00+00:00")
+                == "already recorded"
+            ):
+                raise AlreadyRecordedError
+            raise AssertionError("completion replay was not recognized")
+
+        with self.assertRaises(AlreadyRecordedError):
+            backend.mutate(
+                "AR-0001", None, "retry-circuit-complete", "2026-09-08T00:01:00+00:00", replay
+            )
+        self.assertEqual(5, backend.load_tasks()[0][1]["task_revision"])
+        with self.assertRaisesRegex(RuntimeError, "identity-bound completion"):
+            backend.mutate("AR-0001", None, "update", "2026-09-08T00:01:00+00:00", finish)
+
+    def test_sqlite_overlapping_runs_record_both_results_once(self) -> None:
+        import concurrent.futures
+        import threading
+
+        self.configure_core(backend="sqlite")
+        backend = self.create(
+            [
+                task(
+                    "AR-0001",
+                    status="in_progress",
+                    owner="worker",
+                    claim_expires="2099-01-01T00:00:00+00:00",
+                )
+            ]
+        )
+        barrier = threading.Barrier(2)
+
+        def child(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            barrier.wait(timeout=10)
+            return subprocess.CompletedProcess(command, 0 if command == ["one"] else 1)
+
+        def execute(command: str) -> int:
+            return int(
+                CORE.cmd_run(argparse.Namespace(task="AR-0001", owner="worker", command=[command]))
+            )
+
+        with (
+            patch.object(CORE.subprocess, "run", side_effect=child),
+            patch.object(CORE.al, "policy", return_value=None),
+            patch.object(CORE, "export_sqlite_projections"),
+            patch.object(CORE, "reconcile", return_value=True),
+            concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            results = list(pool.map(execute, ("one", "two")))
+        self.assertEqual([0, 1], results)
+        meta = backend.load_tasks()[0][1]
+        self.assertEqual(2, len(meta["retry_circuit"]["completions"]))
+        self.assertEqual([], meta["retry_circuit"]["reservations"])
+        with sqlite3.connect(self.database) as connection:
+            values = connection.execute(
+                "SELECT returncode FROM command_results ORDER BY returncode"
+            ).fetchall()
+            ids = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT reservation_id FROM command_result_reservations"
+                )
+            }
+        self.assertEqual([(0,), (1,)], values)
+        self.assertEqual({item["id"] for item in meta["retry_circuit"]["completions"]}, ids)
+
+    def test_command_result_reservation_is_transactional_and_unique(self) -> None:
+        from tools import upgrade_authority
+
+        backend = self.create()
+        result = ("AR-0001", "worker", "a" * 64, 0, "EXIT", "2026-09-08T00:01:00+00:00")
+        backend.append_command_result(*result, reservation_id="a" * 32)
+        with self.assertRaises(RuntimeError):
+            backend.append_command_result(*result, reservation_id="a" * 32)
+        with self.assertRaises(ValueError):
+            backend.append_command_result(*result, reservation_id="invalid")
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(
+                1, connection.execute("SELECT count(*) FROM command_results").fetchone()[0]
+            )
+            snapshot = upgrade_authority._authority_rows(connection)
+        self.assertEqual([[1, "a" * 32]], snapshot["command_result_reservations"])
+
+    def test_import_command_result_reservations_preserves_sequence(self) -> None:
+        records = [
+            {
+                "task": "AR-0001",
+                "owner": "worker",
+                "argv_sha256": "a" * 64,
+                "returncode": index,
+                "classification": "EXIT",
+                "at": "2026-09-08",
+                "reservation_id": digit * 32,
+            }
+            for index, digit in enumerate(("a", "b"))
+        ]
+        create_database(
+            self.database,
+            BINDING,
+            [task("AR-0001")],
+            imported_at="2026-09-08",
+            source_backend="git",
+            source_checkpoint="checkpoint",
+            command_results=records,
+        )
+        with sqlite3.connect(self.database) as connection:
+            rows = connection.execute(
+                "SELECT r.returncode, s.reservation_id FROM command_results r "
+                "JOIN command_result_reservations s ON s.result_sequence=r.sequence "
+                "ORDER BY r.sequence"
+            ).fetchall()
+        self.assertEqual([(0, "a" * 32), (1, "b" * 32)], rows)
+
+    def test_sqlite_completion_failure_retains_the_exact_reservation(self) -> None:
+        from tools import retry_circuit
+
+        identity = retry_circuit.normalized_identity("a" * 64, None, [])
+        active = task(
+            "AR-0001",
+            status="in_progress",
+            owner="worker",
+            claim_expires="2099-01-01T00:00:00+00:00",
+        )
+        retry_circuit.reserve(
+            active[1],
+            identity,
+            3,
+            "1" * 32,
+            "2026-09-08T00:00:00+00:00",
+            "2098-01-01T00:00:00+00:00",
+        )
+        active[1]["task_revision"] += 1
+        backend = self.create([active])
+        args = argparse.Namespace(
+            retry_circuit_reservation="1" * 32,
+            retry_circuit_identity=identity,
+            owner="worker",
+            autonomy_returncode=0,
+            retry_circuit_classification="EXIT",
+            retry_circuit_failure=None,
+        )
+
+        def finish(meta: dict[str, Any], _tasks: list[Any]) -> tuple[str, str]:
+            retry_circuit.completion(args, meta, "2026-09-08T00:01:00+00:00")
+            raise RuntimeError("simulated precommit crash")
+
+        with self.assertRaisesRegex(RuntimeError, "simulated precommit crash"):
+            backend.mutate(
+                "AR-0001", None, "retry-circuit-complete", "2026-09-08T00:01:00+00:00", finish
+            )
+        unchanged = backend.load_tasks()[0][1]
+        self.assertEqual("1" * 32, unchanged["retry_circuit"]["reservations"][0]["id"])
+        self.assertNotIn("completions", unchanged["retry_circuit"])
+
     def test_additive_issue_series_schema_stays_inside_legacy_transaction(self) -> None:
         backend = self.create()
         connection = sqlite3.connect(self.database, isolation_level=None)
@@ -3450,6 +3654,15 @@ class SQLiteStorageTest(unittest.TestCase):
         self.assertEqual(["AR-0001"], projected)
         with self.assertRaisesRegex(RuntimeError, "BACKEND_INACTIVE"):
             backend.load_tasks()
+
+    def test_retire_rejects_unexportable_identity_bound_command_results(self) -> None:
+        backend = self.create()
+        backend.append_command_result(
+            "AR-0001", "worker", "a" * 64, 0, "EXIT", "2026-09-08", "b" * 32
+        )
+        with self.assertRaisesRegex(RuntimeError, "SQLITE_COMMAND_RESULTS_NOT_EXPORTED"):
+            backend.retire(lambda _tasks: self.fail("must not project"), self.fail)
+        self.assertEqual("open", backend.load_tasks()[0][1]["status"])
 
     def test_retire_selector_failure_rolls_back_database_state(self) -> None:
         backend = self.create()

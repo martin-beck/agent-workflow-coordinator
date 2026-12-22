@@ -57,24 +57,32 @@ def cmd_run(runtime: Any, args: argparse.Namespace) -> int:  # noqa: C901
         _, recorded, _ = runtime.locate(args.task)
         execution_revision = int(recorded["task_revision"])
     if hasattr(args, "retry_circuit_reservation"):
-        resolution_revision = getattr(args, "retry_circuit_resolution_revision", None)
-        if type(resolution_revision) is not int:
-            raise RuntimeError("retry circuit reservation is missing its resolution revision")
-        args.expected_revision = resolution_revision
         args.retry_circuit_failure = (
             ("SUBPROCESS_TIMEOUT" if timed_out else "RETRYABLE" if returncode == 75 else "EXIT")
             if returncode
             else None
         )
-        try:
-            runtime.mutate(args, "retry-circuit-resolve", policy)
-        except Exception:
-            runtime.append_command_result(
-                args.task, args.owner, command_hash, returncode, timed_out
-            )
-            raise
-        _, current, _ = runtime.locate(args.task)
-        execution_revision = int(current["task_revision"])
+        args.retry_circuit_classification = "SUBPROCESS_TIMEOUT" if timed_out else "EXIT"
+        args.autonomy_returncode = returncode
+        runtime.append_command_result(
+            args.task,
+            args.owner,
+            command_hash,
+            returncode,
+            timed_out,
+            args.retry_circuit_reservation,
+        )
+        if hasattr(args, "autonomy_limits_policy"):
+            args.autonomy_diff_bytes = runtime.al.diff_bytes(runtime.ROOT)
+        args.note = (
+            f"Recorded command timeout; classification=SUBPROCESS_TIMEOUT; "
+            f"deadline={timeout:.1f}s; command argv SHA-256 {command_hash}."
+            if timed_out
+            else f"Recorded command exit {returncode}; command argv SHA-256 {command_hash}."
+        )
+        args._session_trigger = "run"
+        runtime.mutate(args, "retry-circuit-complete", policy)
+        return reconcile_result(runtime, args, policy, command_hash, returncode)
     if hasattr(args, "autonomy_limits_policy"):
         try:
             _, current, _ = runtime.locate(args.task)
@@ -93,9 +101,6 @@ def cmd_run(runtime: Any, args: argparse.Namespace) -> int:  # noqa: C901
     try:
         runtime.append_command_result(args.task, args.owner, command_hash, returncode, timed_out)
     except Exception as error:
-        # Unbound runs resolve their slot first, so an append failure cannot
-        # strand capacity after a command has already exited. Bound runs retain
-        # their established execution-result/journal/finish sequence.
         if execution_id is not None:
             raise RuntimeError(
                 "EXECUTION_RESULT_UNKNOWN: command result could not be journaled"
@@ -123,6 +128,12 @@ def cmd_run(runtime: Any, args: argparse.Namespace) -> int:  # noqa: C901
         runtime.mutate(update, "execution-finish", policy)
     else:
         runtime.mutate(update, "update", policy)
+    return reconcile_result(runtime, args, policy, command_hash, returncode)
+
+
+def reconcile_result(
+    runtime: Any, args: argparse.Namespace, policy: Any, command_hash: str, returncode: int
+) -> int:
     sqlite = runtime.backend_selection()["backend"] == "sqlite"
     try:
         runtime.require_policy_unchanged(runtime.ROOT, policy)

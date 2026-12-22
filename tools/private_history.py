@@ -50,6 +50,7 @@ BODY_EVENT_KINDS = frozenset(
         "retry-circuit",
         "retry-circuit-reserve",
         "retry-circuit-resolve",
+        "retry-circuit-complete",
         "autonomy-limits",
         "autonomy-limits-preflight",
         "autonomy-limits-record",
