@@ -36,7 +36,13 @@ def cmd_run(runtime: Any, args: argparse.Namespace) -> int:  # noqa: C901
             returncode=returncode,
             recorded_at=runtime.now(),
         )
-        runtime.mutate(result, "execution-result", policy)
+        try:
+            runtime.mutate(result, "execution-result", policy)
+        except runtime.StorageCommittedError:
+            runtime.append_command_result(
+                args.task, args.owner, command_hash, returncode, timed_out
+            )
+            raise
         _, recorded, _ = runtime.locate(args.task)
         execution_revision = int(recorded["task_revision"])
     if hasattr(args, "retry_circuit_reservation"):

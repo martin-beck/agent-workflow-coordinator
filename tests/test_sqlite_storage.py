@@ -1679,7 +1679,8 @@ class SQLiteStorageTest(unittest.TestCase):
             worktree_key="candidate-worker",
             branch="feature/candidate-worker",
         )
-        backend = self.create([active])
+        other = task("AR-0002")
+        backend = self.create([active, other])
         self.configure_core(backend="sqlite")
         envelope_path = self.root / "envelopes"
         envelope_path.mkdir()
@@ -1739,6 +1740,62 @@ class SQLiteStorageTest(unittest.TestCase):
         # clearing the reservation, so the terminal lifecycle consumes three
         # revisions after the binding mutation.
         self.assertEqual(5, completed["task_revision"])
+
+        def inject_unprojectable_task() -> None:
+            connection = sqlite3.connect(self.database)
+            connection.execute(
+                "UPDATE tasks SET body=? WHERE id=?", ("# " + "x" * 200001, "AR-0002")
+            )
+            connection.commit()
+            connection.close()
+
+        command = [sys.executable, "-c", "pass"]
+        argv_hash = hashlib.sha256("\0".join(command).encode()).hexdigest()
+        real_run = CORE.subprocess.run
+
+        def run_then_invalidate(*args: Any, **kwargs: Any) -> Any:
+            result = real_run(*args, **kwargs)
+            if args and args[0] == command:
+                inject_unprojectable_task()
+            return result
+
+        with (
+            patch.object(CORE, "sandboxed_envelope_command", return_value=command),
+            patch.object(CORE.subprocess, "run", side_effect=run_then_invalidate),
+            self.assertRaisesRegex(CORE.StorageCommittedError, "SQLITE_COMMITTED_EXPORT_FAILED"),
+        ):
+            CORE.cmd_run(
+                argparse.Namespace(
+                    task="AR-0001",
+                    owner="worker-a",
+                    timeout_seconds=5.0,
+                    command_class="test",
+                    scope_path=[],
+                    command=command,
+                )
+            )
+        completed = backend.load_tasks()[0][1]
+        self.assertTrue(
+            CORE.execution_result_matches(
+                completed["execution_reservation"], completed["execution_result"]
+            )
+        )
+        self.assertTrue(backend.has_command_result("AR-0001", "worker-a", argv_hash))
+        connection = sqlite3.connect(self.database)
+        connection.execute("UPDATE tasks SET body=? WHERE id=?", ("# Test\n", "AR-0002"))
+        connection.commit()
+        connection.close()
+        CORE.mutate(
+            argparse.Namespace(
+                task="AR-0001",
+                owner="worker-a",
+                expected_revision=completed["task_revision"],
+                execution_id=completed["execution_reservation"]["execution_id"],
+                note="Recovered completion.",
+            ),
+            "execution-finish",
+        )
+        self.assertNotIn("execution_reservation", backend.load_tasks()[0][1])
 
     def test_every_write_route_enters_fence_before_sqlite_mutation(self) -> None:
         ordinary = self.create()
