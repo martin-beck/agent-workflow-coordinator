@@ -50,6 +50,9 @@ BODY_EVENT_KINDS = frozenset(
         "retry-circuit",
         "retry-circuit-reserve",
         "retry-circuit-resolve",
+        "autonomy-limits",
+        "autonomy-limits-preflight",
+        "autonomy-limits-record",
         "checkpoint",
         "rollback",
         "repair-legacy-acceptance",
@@ -73,7 +76,7 @@ def sqlite_event_history(
         if event_revision != revision:
             break
         revision -= 1
-        if kind == "reconcile":
+        if kind in {"reconcile", "repair-private-history"}:
             continue
         if kind not in BODY_EVENT_KINDS:
             break

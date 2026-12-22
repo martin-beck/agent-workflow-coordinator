@@ -964,7 +964,9 @@ class SQLiteBackend:
         checkpoint_factory: Callable[[Meta], Meta] | None = None,
     ) -> None:
         """Apply one transition and CAS the authoritative revision in one transaction."""
-        with self.transaction(validate_projection=kind != "execution-result") as connection:
+        with self.transaction(
+            validate_projection=kind not in {"execution-result", "retry-circuit-resolve"}
+        ) as connection:
             tasks = self._load(connection)
             selected = next((task for task in tasks if task[1]["id"] == task_id), None)
             if selected is None:

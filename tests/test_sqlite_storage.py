@@ -4,8 +4,10 @@
 """SQLite backend conformance, fault and real multiprocess tests."""
 
 import argparse
+import ast
 import hashlib
 import importlib.util
+import inspect
 import json
 import multiprocessing
 import os
@@ -354,9 +356,12 @@ class SQLiteStorageTest(unittest.TestCase):
         prefix, suffix = sqlite_event_history(body, 4, events)
         self.assertEqual("description", prefix)
         self.assertEqual(2, len(suffix))
+        repaired = [events[0], events[1], (3, at, "redacted", "repair-private-history"), events[3]]
+        prefix, suffix = sqlite_event_history(body, 4, repaired)
+        self.assertEqual("description", prefix)
+        self.assertEqual(2, len(suffix))
         for event in (
             (3, at, "changed", "unknown"),
-            (3, at, "redacted", "repair-private-history"),
             (2, at, "same note", "reconcile"),
         ):
             broken = [events[0], events[1], event, events[3]]
@@ -364,6 +369,87 @@ class SQLiteStorageTest(unittest.TestCase):
                 prefix, suffix = sqlite_event_history(body, 4, broken)
                 self.assertEqual(first, prefix)
                 self.assertEqual(1, len(suffix))
+
+    def test_redacted_history_remains_an_unverified_boundary(self) -> None:
+        from tools.private_history import sqlite_event_history, sqlite_task_projection
+
+        at = "2026-01-01T00:00:00Z"
+        redaction = "- [private history redacted; sha256=" + "a" * 64 + "]\n"
+        body = "description\n\n" + redaction
+        events = [(1, at, "private event note redacted", "update")]
+        for revision in range(2, 1502):
+            note = f"public event {revision} " + "x" * 150
+            body = CORE._transition_note(body, note, at)
+            events.append((revision, at, note, "autonomy-limits-record"))
+        events.append((1502, at, "redacted", "repair-private-history"))
+        prefix, entries = sqlite_event_history(body, 1502, events)
+        self.assertEqual("description\n\n" + redaction, prefix)
+        self.assertEqual(1500, len(entries))
+        projection = sqlite_task_projection({"task_revision": 1502}, body, events)
+        self.assertIn(redaction, projection)
+        self.assertIn("Earlier task history omitted", projection)
+
+        # A late redaction cannot prove the preceding history boundary.
+        late_body = "description\n\n" + "older unverified text\n" * 12000 + redaction
+        late_body = CORE._transition_note(late_body, "latest", at)
+        late_events = [(1, at, "latest", "update"), (2, at, "redacted", "repair-private-history")]
+        with self.assertRaisesRegex(RuntimeError, "description or metadata exceeds"):
+            sqlite_task_projection({"task_revision": 2}, late_body, late_events)
+
+    def test_event_history_covers_lifecycle_and_autonomy_transitions(self) -> None:
+        from tools.private_history import BODY_EVENT_KINDS, sqlite_event_history
+
+        tree = ast.parse(inspect.getsource(CORE.lifecycle_transition_handler))
+        declared = next(
+            [
+                key.value
+                for key in node.keys
+                if isinstance(key, ast.Constant) and isinstance(key.value, str)
+            ]
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Dict)
+            and any(
+                isinstance(key, ast.Constant) and key.value == "execution-result"
+                for key in node.keys
+            )
+        )
+        expected = (
+            set(CORE.LIFECYCLE_MUTATION_COMMANDS)
+            | set(declared)
+            | {
+                "heartbeat",
+                "release",
+                "update",
+                "autonomy-limits",
+                "autonomy-limits-preflight",
+                "autonomy-limits-record",
+            }
+        )
+        self.assertEqual(expected, BODY_EVENT_KINDS)
+        at = "2026-01-01T00:00:00Z"
+        for kind in sorted(expected):
+            body = CORE._transition_note("description", "generated note", at)
+            with self.subTest(kind=kind):
+                prefix, entries = sqlite_event_history(body, 2, [(2, at, "generated note", kind)])
+                self.assertEqual("description", prefix)
+                self.assertEqual(1, len(entries))
+
+    def test_autonomy_history_is_bounded_without_losing_description(self) -> None:
+        from tools.private_history import sqlite_task_projection
+
+        at = "2026-01-01T00:00:00Z"
+        description = "# Task\n\nDescription stays intact.\n"
+        body = description
+        events = []
+        for revision in range(2, 1502):
+            note = "Autonomy limits recorded " + "detail " * 24
+            body = CORE._transition_note(body, note, at)
+            events.append((revision, at, note, "autonomy-limits-record"))
+        self.assertGreater(len(body.encode()), 200000)
+        projected = sqlite_task_projection({"task_revision": 1501}, body, events)
+        self.assertIn(description, projected)
+        self.assertIn("Earlier task history omitted", projected)
+        self.assertLessEqual(len(projected.encode()), 200000)
 
     def test_large_imported_description_fails_closed_even_after_valid_event(self) -> None:
         from tools.private_history import sqlite_task_projection
@@ -399,6 +485,51 @@ class SQLiteStorageTest(unittest.TestCase):
         writer = CORE.mutating_sqlite_backend()
         writer.append_command_result("AR-0001", "worker", "a" * 64, 0, "EXIT", "2026-01-01")
         self.assertTrue(backend.has_command_result("AR-0001", "worker", "a" * 64))
+
+    def test_unbound_run_records_result_when_projection_breaks_during_subprocess(self) -> None:
+        self.configure_core(backend="sqlite")
+        active = task(
+            "AR-0001",
+            status="in_progress",
+            owner="worker-a",
+            claim_expires="2099-01-01T00:00:00+00:00",
+        )
+        backend = self.create([active, task("AR-0002")])
+        CORE.export_sqlite_projections()
+        command = [sys.executable, "-c", "pass"]
+        command_hash = hashlib.sha256("\0".join(command).encode()).hexdigest()
+        real_run = CORE.subprocess.run
+
+        def run_then_invalidate(*args: Any, **kwargs: Any) -> Any:
+            result = real_run(*args, **kwargs)
+            if args and args[0] == command:
+                with closing(sqlite3.connect(self.database)) as connection:
+                    connection.execute(
+                        "UPDATE tasks SET body=? WHERE id=?", ("# " + "x" * 200001, "AR-0002")
+                    )
+                    connection.commit()
+            return result
+
+        with (
+            patch.object(CORE.subprocess, "run", side_effect=run_then_invalidate),
+            self.assertRaisesRegex(CORE.StorageCommittedError, "SQLITE_COMMITTED_EXPORT_FAILED"),
+        ):
+            CORE.cmd_run(
+                argparse.Namespace(
+                    task="AR-0001",
+                    owner="worker-a",
+                    timeout_seconds=5.0,
+                    command=command,
+                )
+            )
+        completed = backend.load_tasks()[0][1]
+        self.assertFalse(completed.get("retry_circuit", {}).get("reservations", []))
+        self.assertTrue(backend.has_command_result("AR-0001", "worker-a", command_hash))
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.execute("UPDATE tasks SET body=? WHERE id=?", ("# Test\n", "AR-0002"))
+            connection.commit()
+        CORE.export_sqlite_projections()
+        self.assertTrue(backend.has_command_result("AR-0001", "worker-a", command_hash))
 
     def test_execution_result_survives_unprojectable_other_task(self) -> None:
         from test_sqlite_execution_envelope_durability import SQLiteExecutionEnvelopeDurabilityTests

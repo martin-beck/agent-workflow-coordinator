@@ -330,6 +330,30 @@ class RetryCircuitTests(unittest.TestCase):
             )
         self.assertEqual(4, runtime.meta["task_revision"])
         self.assertEqual(1, len(runtime.meta["retry_circuit"]["reservations"]))
+        self.assertIn("journal", runtime.calls)
+
+    def test_autonomy_accounting_failure_preserves_command_journal(self) -> None:
+        runtime = FailingRunRuntime()
+
+        class Accounting:
+            def diff_bytes(self, _root: object) -> int:
+                raise RuntimeError("accounting unavailable")
+
+        runtime.al = Accounting()  # type: ignore[attr-defined]
+        with self.assertRaisesRegex(RuntimeError, "accounting unavailable"):
+            run_command.cmd_run(
+                runtime,
+                argparse.Namespace(
+                    task="AR-0001",
+                    owner="worker",
+                    command=["false"],
+                    command_class=None,
+                    scope_path=[],
+                    retry_window=3,
+                    autonomy_limits_policy={},
+                ),
+            )
+        self.assertEqual(["retry-circuit-resolve", "journal"], runtime.calls)
 
     def test_bound_run_keeps_execution_envelope_result_journal_finish_sequence(self) -> None:
         runtime = BoundRunRuntime()
