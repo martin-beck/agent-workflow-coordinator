@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.22 - 2026-12-22
+
+- Bound SQLite task projections while preserving complete authoritative task
+  history, privacy checks, and explicit full-history access. Prevent lossy Git
+  migration and preflight projection failures before ordinary mutations.
+- Preserve command-result evidence when execution completes but projection or
+  accounting fails. Recognize generated autonomy and privacy-repair events.
+- Oversized history with an unverifiable redacted boundary still fails closed;
+  projection recovery for that case remains tracked as AR-0150.
+
 ## 0.7.21 - 2026-12-21
 
 - Add audited, revision-fenced correction of legacy acceptance evidence while
