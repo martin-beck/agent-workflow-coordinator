@@ -236,6 +236,9 @@ private `.handoff-git-parent-*` temporary directory. Do not remove these while t
 its sandbox descendants are alive. After confirming that the owner and all descendants have exited,
 inspect the exact worktree and branch, preserve any required evidence, and remove only the stale
 lockfiles and temporary directory belonging to that failed invocation before retrying.
+If the helper reports that child termination could not be confirmed, the coordinator deliberately
+retains both Git lockfiles and the private projection. Treat this as a recovery condition, not a
+successful command: inspect and stop any surviving helper or sandbox processes before removing them.
 
 For a task not yet bound to a worktree, create an independent clone as a direct child of the configured
 `projects_root`, check out the intended task branch and exact reviewed commit, claim the task, then

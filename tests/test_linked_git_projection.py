@@ -31,6 +31,51 @@ from tools.linked_git_projection import (
 
 
 class OriginTests(unittest.TestCase):
+    def test_child_spawn_defers_termination_until_owned(self) -> None:
+        from tools import linked_git_projection
+
+        for interrupted_by in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=interrupted_by):
+                child = unittest.mock.Mock()
+                child.poll.return_value = None
+                events: list[str] = []
+
+                def spawn(
+                    *_args: object,
+                    recorded: list[str] = events,
+                    signum: int = interrupted_by,
+                    result: object = child,
+                    **_kwargs: object,
+                ) -> object:
+                    recorded.append("spawn")
+                    os.kill(os.getpid(), signum)
+                    return result
+
+                child.kill.side_effect = lambda recorded=events: recorded.append("kill")
+                child.wait.side_effect = lambda recorded=events, **_kwargs: recorded.append("reap")
+                with (
+                    patch("tools.linked_git_projection.subprocess.Popen", side_effect=spawn),
+                    self.assertRaises(SystemExit),
+                    linked_git_projection.owned_child(["fixture"]),
+                ):
+                    self.fail("interrupted child must not execute")
+                self.assertEqual(["spawn", "kill", "reap"], events)
+
+    def test_child_reap_timeout_is_explicit(self) -> None:
+        from tools import linked_git_projection
+
+        child = unittest.mock.Mock()
+        child.poll.return_value = None
+        child.wait.side_effect = subprocess.TimeoutExpired("fixture", 5)
+        with (
+            patch("tools.linked_git_projection.subprocess.Popen", return_value=child),
+            self.assertRaisesRegex(linked_git_projection.ReapUnconfirmedError, "unconfirmed"),
+            linked_git_projection.owned_child(["fixture"]),
+        ):
+            pass
+        child.kill.assert_called_once()
+        child.wait.assert_called_once_with(timeout=5)
+
     def test_coordinator_binding_rejects_invalid_and_dead_parent(self) -> None:
         from tools import execution_envelope
 
@@ -269,6 +314,108 @@ class OriginTests(unittest.TestCase):
                     coordinator.kill()
                     coordinator.wait(timeout=10)
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux parent-death signals")
+    def test_parent_death_during_child_spawn_reaps_before_cleanup(self) -> None:
+        for operation in ("projection", "sandbox"):
+            with self.subTest(operation=operation), TemporaryDirectory() as temporary:
+                base = Path(temporary)
+                spawned = base / "spawned"
+                reaped = base / "reaped"
+                late = base / "late"
+                source = (
+                    "import os,subprocess,sys,time\n"
+                    "parent=os.getpid()\n"
+                    "code='\\n'.join([\n"
+                    " 'import os,pathlib,subprocess,sys,time',\n"
+                    " 'from tools.execution_envelope import _bind_coordinator_lifetime',\n"
+                    " 'from tools import linked_git_projection as module',\n"
+                    " '_bind_coordinator_lifetime(int(sys.argv[1]))',\n"
+                    " 'real=module.subprocess.Popen',\n"
+                    " 'def spawn(*args, **kwargs):',\n"
+                    " ' child=real(*args, **kwargs)',\n"
+                    " ' pathlib.Path(sys.argv[2]).write_text(str(child.pid))',\n"
+                    " ' time.sleep(2)',\n"
+                    " ' return child',\n"
+                    " 'module.subprocess.Popen=spawn',\n"
+                    " 'code=\\\"import pathlib,sys,time; time.sleep(4); \\\"',\n"
+                    " 'code+=\\\"pathlib.Path(sys.argv[1]).touch()\\\"',\n"
+                    " 'args=[sys.executable, \\\"-c\\\", code, sys.argv[4]]',\n"
+                    " 'try:',\n"
+                    " ' if sys.argv[5] == \\\"projection\\\":',\n"
+                    " '  module._projection_command(args, timeout=30)',\n"
+                    " ' else:',\n"
+                    " '  with module.owned_child(args) as child:',\n"
+                    " '   child.wait()',\n"
+                    " 'finally:',\n"
+                    " ' pid=int(pathlib.Path(sys.argv[2]).read_text())',\n"
+                    " ' try:',\n"
+                    " '  os.kill(pid, 0)',\n"
+                    " ' except ProcessLookupError:',\n"
+                    " '  pathlib.Path(sys.argv[3]).touch()'])\n"
+                    "subprocess.Popen([sys.executable,'-c',code,str(parent),*sys.argv[1:]], "
+                    "start_new_session=True)\n"
+                    "time.sleep(30)\n"
+                )
+                coordinator = subprocess.Popen(  # noqa: S603
+                    [sys.executable, "-c", source, str(spawned), str(reaped), str(late), operation]
+                )
+                try:
+                    deadline = time.monotonic() + 10
+                    while not spawned.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(spawned.exists(), "child did not reach spawn window")
+                    coordinator.kill()
+                    coordinator.wait(timeout=10)
+                    deadline = time.monotonic() + 10
+                    while not reaped.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(reaped.exists(), "child was not reaped before cleanup")
+                    self.assertFalse(late.exists())
+                finally:
+                    if coordinator.poll() is None:
+                        coordinator.kill()
+                        coordinator.wait(timeout=10)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux parent-death signals")
+    def test_dead_coordinator_before_helper_binding_never_starts_work(self) -> None:
+        with TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            ready = base / "ready"
+            go = base / "go"
+            late = base / "late"
+            source = (
+                "import os,subprocess,sys,time\n"
+                "parent=os.getpid()\n"
+                "code='\\n'.join([\n"
+                " 'import pathlib,sys,time',\n"
+                " 'from tools.execution_envelope import _bind_coordinator_lifetime',\n"
+                " 'pathlib.Path(sys.argv[2]).touch()',\n"
+                " 'while not pathlib.Path(sys.argv[3]).exists(): time.sleep(0.01)',\n"
+                " '_bind_coordinator_lifetime(int(sys.argv[1]))',\n"
+                " 'pathlib.Path(sys.argv[4]).touch()'])\n"
+                "subprocess.Popen([sys.executable,'-c',code,str(parent),*sys.argv[1:]], "
+                "start_new_session=True, stderr=subprocess.DEVNULL)\n"
+                "time.sleep(30)\n"
+            )
+            coordinator = subprocess.Popen(  # noqa: S603
+                [sys.executable, "-c", source, str(ready), str(go), str(late)]
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists())
+                coordinator.kill()
+                coordinator.wait(timeout=10)
+                go.touch()
+                time.sleep(1)
+                self.assertFalse(late.exists())
+            finally:
+                go.touch()
+                if coordinator.poll() is None:
+                    coordinator.kill()
+                    coordinator.wait(timeout=10)
+
     def test_only_one_literal_credential_free_https_origin_is_accepted(self) -> None:
         self.assertEqual(
             "https://example.test/repo.git",
@@ -348,6 +495,63 @@ class LinkedProjectionTests(unittest.TestCase):
             check=check,
         )
         return result.stdout
+
+    def test_unconfirmed_reap_retains_fence_and_projection(self) -> None:
+        from tools import credential_handoff, linked_git_projection
+
+        args = argparse.Namespace(
+            _envelope_worktree_fd=self.descriptor,
+            _envelope_worktree=str(self.worktree),
+            _envelope_linked_projection=True,
+            _envelope_branch="selected",
+            _envelope_expected_head=self.git("rev-parse", "selected").strip(),
+        )
+        command = ["python", "-c", "pass", "root", json.dumps({"specification": {}})]
+        parent = self.base / "projection-parent"
+
+        def unfinished(*_args: object) -> subprocess.CompletedProcess[bytes]:
+            (parent / "projected-data").touch()
+            return subprocess.CompletedProcess(command, linked_git_projection.REAP_UNCONFIRMED_EXIT)
+
+        parent.mkdir()
+        with (
+            patch("tools.credential_handoff.tempfile.mkdtemp", return_value=str(parent)),
+            patch("tools.credential_handoff._run_linked_helper", side_effect=unfinished),
+            self.assertRaisesRegex(linked_git_projection.ReapUnconfirmedError, "unconfirmed"),
+        ):
+            credential_handoff.run_envelope_subprocess(command, 30, args)
+        self.assertTrue((parent / "projected-data").exists())
+        self.assertTrue((self.repo / ".git/worktrees/worktree/HEAD.lock").exists())
+        self.assertTrue((self.repo / ".git/refs/heads/selected.lock").exists())
+
+    def test_unconfirmed_top_level_helper_reap_retains_fence(self) -> None:
+        from tools import credential_handoff, linked_git_projection
+
+        args = argparse.Namespace(
+            _envelope_worktree_fd=self.descriptor,
+            _envelope_worktree=str(self.worktree),
+            _envelope_linked_projection=True,
+            _envelope_branch="selected",
+            _envelope_expected_head=self.git("rev-parse", "selected").strip(),
+        )
+        command = ["python", "-c", "pass", "root", json.dumps({"specification": {}})]
+        child = unittest.mock.Mock(pid=1234)
+        child.wait.side_effect = [KeyboardInterrupt(), subprocess.TimeoutExpired(command, 5)]
+        real_popen = subprocess.Popen
+
+        def spawn(*popen_args: object, **kwargs: object) -> object:
+            if kwargs.get("start_new_session"):
+                return child
+            return real_popen(*popen_args, **kwargs)  # type: ignore[call-overload]
+
+        with (
+            patch("tools.credential_handoff.subprocess.Popen", side_effect=spawn),
+            patch("tools.credential_handoff.os.killpg"),
+            self.assertRaisesRegex(linked_git_projection.ReapUnconfirmedError, "unconfirmed"),
+        ):
+            credential_handoff.run_envelope_subprocess(command, 30, args)
+        self.assertTrue((self.repo / ".git/worktrees/worktree/HEAD.lock").exists())
+        self.assertTrue((self.repo / ".git/refs/heads/selected.lock").exists())
 
     @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required")
     def test_spawn_interruption_stops_sandbox_descendants_before_unlock(self) -> None:

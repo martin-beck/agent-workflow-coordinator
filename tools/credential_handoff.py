@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -33,20 +34,33 @@ def run_envelope_subprocess(
         if credential_fd is not None:
             pass_fds.append(int(credential_fd))
         if getattr(args, "_envelope_linked_projection", False):
-            with (
-                linked_git_projection.publication_fence(
-                    int(args._envelope_worktree_fd),
-                    args._envelope_branch,
-                    args._envelope_expected_head,
-                ),
-                tempfile.TemporaryDirectory(prefix=".handoff-git-parent-") as temporary,
+            with linked_git_projection.publication_fence(
+                int(args._envelope_worktree_fd),
+                args._envelope_branch,
+                args._envelope_expected_head,
             ):
-                payload = json.loads(command[4])
-                payload["specification"]["projection_parent"] = temporary
-                payload["specification"]["coordinator_pid"] = os.getpid()
-                scoped_command = list(command)
-                scoped_command[4] = json.dumps(payload)
-                return _run_linked_helper(scoped_command, timeout, args, tuple(pass_fds))
+                temporary = tempfile.mkdtemp(prefix=".handoff-git-parent-")
+                try:
+                    payload = json.loads(command[4])
+                    payload["specification"]["projection_parent"] = temporary
+                    payload["specification"]["coordinator_pid"] = os.getpid()
+                    scoped_command = list(command)
+                    scoped_command[4] = json.dumps(payload)
+                    result = _run_linked_helper(scoped_command, timeout, args, tuple(pass_fds))
+                    if result.returncode == linked_git_projection.REAP_UNCONFIRMED_EXIT:
+                        raise linked_git_projection.ReapUnconfirmedError(
+                            "linked publication child termination is unconfirmed; "
+                            "preserve locks and projection and inspect running processes"
+                        )
+                except linked_git_projection.ReapUnconfirmedError:
+                    raise
+                except BaseException:
+                    with suppress(FileNotFoundError):
+                        shutil.rmtree(temporary)
+                    raise
+                with suppress(FileNotFoundError):
+                    shutil.rmtree(temporary)
+                return result
         return subprocess.run(  # noqa: S603
             command,
             cwd=str(args._envelope_worktree),
@@ -108,9 +122,22 @@ def _run_linked_helper(  # noqa: C901 -- signal ownership must surround the enti
             return subprocess.CompletedProcess(command, returncode)
         except BaseException:
             if process is not None and not completed:
-                with suppress(ProcessLookupError):
+                try:
                     os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5)
+                except ProcessLookupError:
+                    pass
+                except OSError as error:
+                    raise linked_git_projection.ReapUnconfirmedError(
+                        "cannot stop linked publication helper; "
+                        "preserve locks and projection and inspect running processes"
+                    ) from error
+                try:
+                    process.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    raise linked_git_projection.ReapUnconfirmedError(
+                        "linked publication helper termination is unconfirmed; "
+                        "preserve locks and projection and inspect running processes"
+                    ) from error
             raise
         finally:
             signal.signal(signal.SIGTERM, previous_term)

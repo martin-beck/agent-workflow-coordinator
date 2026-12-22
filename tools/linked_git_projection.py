@@ -16,9 +16,11 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
+from types import FrameType
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -29,6 +31,76 @@ PERMISSION_REMEDY = (
     "; use an independently reviewed private clone or remove group/other write "
     "access from the checkout and Git metadata, then retry"
 )
+REAP_UNCONFIRMED_EXIT = 125
+
+
+class ReapUnconfirmedError(RuntimeError):
+    """A child may still be alive; retain the publication fence for recovery."""
+
+
+class ProjectionDirectory:
+    """Explicitly managed private projection directory."""
+
+    def __init__(self, parent: str | None) -> None:
+        self.name = tempfile.mkdtemp(prefix=".handoff-git-", dir=parent)
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.name)
+
+
+@contextmanager
+def defer_termination() -> Iterator[None]:
+    """Defer catchable termination until subprocess ownership is established."""
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("linked publication helper must run on its main thread")
+    pending: int | None = None
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+
+    def defer(signum: int, _frame: FrameType | None) -> None:
+        nonlocal pending
+        pending = signum
+
+    signal.signal(signal.SIGINT, defer)
+    try:
+        signal.signal(signal.SIGTERM, defer)
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, previous_term)
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+    if pending is not None:
+        raise SystemExit(128 + pending)
+
+
+@contextmanager
+def owned_child(command: list[str], **kwargs: Any) -> Iterator[subprocess.Popen[bytes]]:
+    """Own a child before delivering pending termination; reap it before exit."""
+    child: subprocess.Popen[bytes] | None = None
+    try:
+        with defer_termination():
+            child = subprocess.Popen(command, **kwargs)  # noqa: S603
+        yield child
+    finally:
+        if child is not None and child.poll() is None:
+            with defer_termination():
+                try:
+                    child.kill()
+                except ProcessLookupError:
+                    pass
+                except OSError as error:
+                    raise ReapUnconfirmedError(
+                        "cannot stop linked publication child; "
+                        "preserve locks and projection and inspect running processes"
+                    ) from error
+                try:
+                    child.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    raise ReapUnconfirmedError(
+                        "linked publication child termination is unconfirmed; "
+                        "preserve locks and projection and inspect running processes"
+                    ) from error
 
 
 def _read_file(directory: int, name: str, limit: int = MAX_METADATA) -> bytes:
@@ -465,6 +537,7 @@ def publication_fence(root_fd: int, branch: str, expected_head: str) -> Iterator
         raise
     descriptors: list[tuple[int, str, int]] = []
     parents: list[int] = [git_fd, common_fd]
+    retain = False
     try:
         _secure_directory(git_fd)
         _secure_directory(common_fd)
@@ -505,11 +578,15 @@ def publication_fence(root_fd: int, branch: str, expected_head: str) -> Iterator
             os.close(current_git)
         if current != selected or current_head != expected_head:
             raise RuntimeError("linked Git HEAD changed while acquiring the publication fence")
-        yield
+        try:
+            yield
+        except ReapUnconfirmedError:
+            retain = True
+            raise
     finally:
         for directory, name, fd in reversed(descriptors):
             try:
-                if os.path.samestat(
+                if not retain and os.path.samestat(
                     os.fstat(fd), os.stat(name, dir_fd=directory, follow_symlinks=False)
                 ):
                     os.unlink(name, dir_fd=directory)
@@ -535,16 +612,10 @@ def _projection_command(
     command: list[str], *, timeout: float, input_data: bytes | None = None, **kwargs: Any
 ) -> None:
     """Stop and reap a projection child before unwinding an interruption."""
-    result = subprocess.Popen(command, **kwargs)  # noqa: S603
-    try:
+    with owned_child(command, **kwargs) as result:
         result.communicate(input=input_data, timeout=timeout)
-    except BaseException:
-        with suppress(ProcessLookupError):
-            result.kill()
-        result.wait()
-        raise
-    if result.returncode:
-        raise subprocess.CalledProcessError(result.returncode, command)
+        if result.returncode:
+            raise subprocess.CalledProcessError(result.returncode, command)
 
 
 def build_projection(
@@ -722,9 +793,9 @@ def open_projection(
     *,
     parent: str | None = None,
     expected_head: str | None = None,
-) -> tuple[tempfile.TemporaryDirectory[str], Path]:
+) -> tuple[ProjectionDirectory, Path]:
     """Create a private temporary projection owned by the caller until cleanup."""
-    temporary = tempfile.TemporaryDirectory(prefix=".handoff-git-", dir=parent)
+    temporary = ProjectionDirectory(parent)
     prior_term = signal.getsignal(signal.SIGTERM)
     prior_int = signal.getsignal(signal.SIGINT)
 
@@ -737,6 +808,8 @@ def open_projection(
         path = Path(temporary.name)
         build_projection(root_fd, path, expected_branch, expected_head)
         return temporary, path / "git"
+    except ReapUnconfirmedError:
+        raise
     except BaseException:
         temporary.cleanup()
         raise

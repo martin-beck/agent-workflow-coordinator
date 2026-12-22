@@ -13,7 +13,6 @@ import re
 import shutil
 import signal
 import stat
-import subprocess
 import sys
 from contextlib import suppress
 from dataclasses import dataclass
@@ -1047,6 +1046,9 @@ def _run_sandbox_helper() -> None:  # noqa: C901 -- descriptor-bound sandbox set
     root_fd = specification.get("root_fd")
     opened: list[int] = []
     projection = None
+    retain_projection = False
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
     try:
         if specification.get("linked_projection"):
             if type(root_fd) is not int or root_fd < 0:
@@ -1144,22 +1146,25 @@ def _run_sandbox_helper() -> None:  # noqa: C901 -- descriptor-bound sandbox set
         signal.signal(signal.SIGINT, terminate)
         credential_fd = specification.get("credential_fd")
         inherited = (*opened, credential_fd) if type(credential_fd) is int else tuple(opened)
-        child = subprocess.Popen(command, pass_fds=inherited)  # noqa: S603
-        try:
+        with linked_git_projection.owned_child(command, pass_fds=inherited) as child:
             raise SystemExit(child.wait())
-        finally:
-            if child.poll() is None:
-                child.terminate()
-                child.wait(timeout=5)
+    except linked_git_projection.ReapUnconfirmedError as error:
+        retain_projection = True
+        print(str(error), file=sys.stderr)
+        raise SystemExit(linked_git_projection.REAP_UNCONFIRMED_EXIT) from error
     finally:
-        for fd in opened:
-            with suppress(OSError):
-                os.close(fd)
-        if projection is not None:
-            projection.cleanup()
-        if coordinator_pid is not None:
-            with suppress(FileNotFoundError):
-                shutil.rmtree(specification["projection_parent"])
+        try:
+            for fd in opened:
+                with suppress(OSError):
+                    os.close(fd)
+            if projection is not None and not retain_projection:
+                projection.cleanup()
+            if coordinator_pid is not None and not retain_projection:
+                with suppress(FileNotFoundError):
+                    shutil.rmtree(specification["projection_parent"])
+        finally:
+            signal.signal(signal.SIGINT, previous_int)
+            signal.signal(signal.SIGTERM, previous_term)
 
 
 def _bind_coordinator_lifetime(expected_pid: object) -> None:

@@ -309,7 +309,7 @@ class ExecutionSandboxTests(unittest.TestCase):
                     patch(
                         "tools.execution_envelope.linked_git_projection.open_projection"
                     ) as open_git,
-                    patch("tools.execution_envelope.subprocess.Popen", return_value=process),
+                    patch("tools.linked_git_projection.subprocess.Popen", return_value=process),
                     self.assertRaises(SystemExit) as result,
                 ):
                     open_git.return_value = projection, root / ".git"
@@ -358,19 +358,56 @@ class ExecutionSandboxTests(unittest.TestCase):
                         "tools.execution_envelope.linked_git_projection.open_projection"
                     ) as open_git,
                     patch(
-                        "tools.execution_envelope.subprocess.Popen", return_value=process
+                        "tools.linked_git_projection.subprocess.Popen", return_value=process
                     ) as popen,
                     self.assertRaisesRegex(RuntimeError, "fixture failure"),
                 ):
                     open_git.return_value = projection, root / ".git"
                     _run_sandbox_helper()
                 self.assertIn(read_fd, popen.call_args.kwargs["pass_fds"])
-                process.terminate.assert_called_once()
+                process.kill.assert_called_once()
                 projection.cleanup.assert_called_once()
             finally:
                 os.close(descriptor)
                 os.close(read_fd)
                 os.close(write_fd)
+
+    def test_sandbox_helper_reports_unconfirmed_child_and_retains_projection(self) -> None:
+        from tools.execution_envelope import _run_sandbox_helper
+        from tools.linked_git_projection import REAP_UNCONFIRMED_EXIT
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / ".git").touch()
+            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            projection = unittest.mock.Mock()
+            process = unittest.mock.Mock()
+            process.poll.return_value = None
+            process.wait.side_effect = [RuntimeError("fixture"), subprocess.TimeoutExpired("x", 5)]
+            payload = {
+                "command": ["bwrap"],
+                "specification": {
+                    "root": str(root),
+                    "root_fd": descriptor,
+                    "mounts": [],
+                    "linked_projection": True,
+                },
+            }
+            try:
+                with (
+                    patch.object(sys, "argv", ["helper", str(root), json.dumps(payload), "--"]),
+                    patch(
+                        "tools.execution_envelope.linked_git_projection.open_projection",
+                        return_value=(projection, root / ".git"),
+                    ),
+                    patch("tools.linked_git_projection.subprocess.Popen", return_value=process),
+                    self.assertRaises(SystemExit) as result,
+                ):
+                    _run_sandbox_helper()
+                self.assertEqual(REAP_UNCONFIRMED_EXIT, result.exception.code)
+                projection.cleanup.assert_not_called()
+            finally:
+                os.close(descriptor)
 
     def test_sandbox_helper_validates_arguments_and_required_checkout_descriptor(self) -> None:
         from tools.execution_envelope import _run_sandbox_helper
@@ -459,7 +496,7 @@ class ExecutionSandboxTests(unittest.TestCase):
                     patch(
                         "tools.execution_envelope.linked_git_projection.open_projection"
                     ) as open_git,
-                    patch("tools.execution_envelope.subprocess.Popen", return_value=process),
+                    patch("tools.linked_git_projection.subprocess.Popen", return_value=process),
                     self.assertRaises(SystemExit) as result,
                 ):
                     open_git.return_value = projection, root / ".git"
