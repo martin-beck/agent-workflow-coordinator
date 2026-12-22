@@ -87,8 +87,12 @@ class ConcurrentRunCases(test_handoffctl.HandoffTest):
         meta, body = CORE.read_task(path)
         identity = CORE.retry_circuit.normalized_identity("a" * 64, None, [])
         CORE.retry_circuit.reserve(
-            meta, identity, 3, "b" * 32,
-            "2026-09-08T00:00:00+00:00", "2098-01-01T00:00:00+00:00",
+            meta,
+            identity,
+            3,
+            "b" * 32,
+            "2026-09-08T00:00:00+00:00",
+            "2098-01-01T00:00:00+00:00",
         )
         CORE.write_task(path, meta, body)
         args = argparse.Namespace(task="AR-0001", owner="worker-a", lease_minutes=10)

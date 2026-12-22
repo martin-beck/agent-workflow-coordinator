@@ -4307,7 +4307,13 @@ def append_command_result(
             else storage_backend()
         )
         command_results.append_backend(
-            selected_backend, now, task_id, owner, command_hash, returncode, timed_out,
+            selected_backend,
+            now,
+            task_id,
+            owner,
+            command_hash,
+            returncode,
+            timed_out,
             reservation_id,
         )
 
