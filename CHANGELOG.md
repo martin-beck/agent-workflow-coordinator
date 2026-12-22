@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.24 - 2026-12-22
+
+- Project only the selected linked-worktree Git metadata for publication and
+  bind the reviewed branch and commit while holding publication fences.
+- Preserve execution reservations and Git fences when helper or descendant
+  termination cannot be confirmed, including helper crashes and interruptions.
+- Publication remains subject to trusted cooperating writers and documented
+  process-isolation assumptions; ordinary shared-writable Git metadata still
+  requires a private checkout or corrected permissions.
+
 ## 0.7.23 - 2026-12-22
 
 - Repair SQLite campaign and resume-card views for large histories with verified

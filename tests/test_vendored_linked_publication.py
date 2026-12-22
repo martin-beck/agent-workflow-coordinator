@@ -78,7 +78,7 @@ class VendoredLinkedPublicationTests(unittest.TestCase):
             )
             (linked / "source").mkdir()
             with patch("builtins.print"):
-                vendor.sync(ROOT, state, "v0.7.23", "1" * 40)
+                vendor.sync(ROOT, state, f"v{handoffctl.COORDINATOR_VERSION}", "1" * 40)
             cli = [sys.executable, str(state / "tools/handoffctl.py")]
             initialized = subprocess.run(  # noqa: S603
                 [
