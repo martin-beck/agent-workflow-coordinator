@@ -82,9 +82,7 @@ if __package__:
         run_command,
     )
     from . import autonomy_limits as al
-    from . import (
-        credential_handoff as _credential_handoff_runtime,
-    )
+    from . import credential_handoff as _credential_handoff_runtime  # noqa: F401
     from . import predicate_ledger_repair as plr
     from . import roles as role_module
     from .board_metrics import build_metrics
@@ -2964,6 +2962,7 @@ def require_optional_revision(args: argparse.Namespace, meta: Meta) -> None:
 def apply_checkpoint(args: argparse.Namespace, meta: Meta) -> str:
     if meta.get("owner") != args.owner:
         raise RuntimeError(f"{args.task} is owned by {meta.get('owner') or 'nobody'}")
+    require_no_execution_reservation(meta)
     if args.expected_revision != meta["task_revision"]:
         raise RuntimeError(
             f"stale revision: expected {args.expected_revision}, current {meta['task_revision']}"
@@ -4088,6 +4087,7 @@ def execution_preflight(args: argparse.Namespace) -> tuple[bool, str, str, float
                     None,
                 )
             rule = prepare_envelope_mounts(args, envelope, worktree, worktree_context)
+            execution_envelope.prepare_linked_checkpoint(args, meta, worktree)
             return True, result.code, result.detail, rule.get("timeout_seconds")
         except RuntimeError as error:
             release_envelope_worktree(args)
@@ -4141,8 +4141,11 @@ def release_envelope_worktree(args: argparse.Namespace) -> None:
         "_envelope_worktree",
         "_envelope_worktree_fd",
         "_envelope_git_metadata",
+        "_envelope_linked_projection",
+        "_envelope_expected_head",
         "_envelope_network",
         "_envelope_state_root",
+        "_envelope_branch",
     ):
         if hasattr(args, name):
             delattr(args, name)
@@ -4295,85 +4298,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     return run_command.cmd_run(_RUN_RUNTIME, args)
 
 
-def _cmd_run_fenced(  # noqa: C901
+def _cmd_run_fenced(
     args: argparse.Namespace,
 ) -> tuple[EvidencePolicy, str, float, bool, int, str | None, int | None]:
-    if backend_selection()["backend"] == "git":
-        config()
-    policy = require_active_owner(args.task, args.owner)
-    timeout = float(getattr(args, "timeout_seconds", COMMAND_TIMEOUT_SECONDS))
-    if timeout <= 0:
-        raise RuntimeError("command timeout must be positive")
-    try:
-        retry_circuit._window(getattr(args, "retry_window", retry_circuit.DEFAULT_WINDOW))
-    except ValueError as error:
-        raise RuntimeError(str(error)) from error
-    timeout_cap = run_envelope_timeout(args)
-    command_hash = hashlib.sha256("\0".join(args.command).encode()).hexdigest()
-    if timeout_cap is not None and timeout > timeout_cap:
-        raise RuntimeError(f"command timeout exceeds envelope limit of {timeout_cap}s")
-    require_policy_unchanged(ROOT, policy)
-    al.prepare(_RUN_RUNTIME, args, policy)
-    command = sandboxed_envelope_command(args)
-    execution_id: str | None = None
-    execution_revision: int | None = None
-    if hasattr(args, "_envelope_worktree"):
-        execution_id = uuid.uuid4().hex
-        expires_at = (
-            (dt.datetime.now(dt.UTC) + dt.timedelta(seconds=timeout + 60))
-            .replace(microsecond=0)
-            .isoformat()
-        )
-        _, current, _ = locate(args.task)
-        reserve = argparse.Namespace(
-            task=args.task,
-            owner=args.owner,
-            expected_revision=current["task_revision"],
-            execution_id=execution_id,
-            execution_expires_at=expires_at,
-            command_class=args.command_class,
-            scope_digest="sha256:"
-            + hashlib.sha256(
-                json.dumps(list(args.scope_path), separators=(",", ":")).encode()
-            ).hexdigest(),
-            argv_digest=command_hash,
-        )
-        mutate(reserve, "execution-start", policy)
-        _, reserved, _ = locate(args.task)
-        execution_revision = int(reserved["task_revision"])
-    if execution_id is None:
-        identity = retry_circuit.normalized_identity(
-            command_hash,
-            getattr(args, "command_class", None),
-            list(getattr(args, "scope_path", [])),
-        )
-        with task_execution_locked(args.task, exclusive=True, phase="retry_circuit_launch"):
-            _, current, _ = locate(args.task)
-            args.expected_revision = int(current["task_revision"])
-            args.retry_circuit_identity = identity
-            args.retry_circuit_reservation = uuid.uuid4().hex
-            args.retry_window = getattr(args, "retry_window", retry_circuit.DEFAULT_WINDOW)
-            args.retry_circuit_expires_at = (
-                (dt.datetime.now(dt.UTC) + dt.timedelta(seconds=timeout + 60))
-                .replace(microsecond=0)
-                .isoformat()
-            )
-            mutate(args, "retry-circuit-reserve", policy)
-            args.retry_circuit_resolution_revision = int(args.expected_revision) + 1
-    timed_out = False
-    try:
-        if not _credential_handoff_runtime:
-            if getattr(args, "credential_fd", None) is not None:
-                raise RuntimeError("credential helper unavailable")
-            proc = subprocess.run(command, stdin=subprocess.DEVNULL, timeout=timeout)
-        else:
-            proc = _credential_handoff_runtime.run_envelope_subprocess(command, timeout, args)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        returncode = 124
-    else:
-        returncode = proc.returncode
-    return policy, command_hash, timeout, timed_out, returncode, execution_id, execution_revision
+    return run_command.cmd_run_fenced(_RUN_RUNTIME, args)
 
 
 def cmd_init(args: argparse.Namespace) -> None:

@@ -10,8 +10,10 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import ssl
 import subprocess
+import sys
 import threading
 import unittest
 from pathlib import Path
@@ -174,9 +176,10 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
 class ExecutionSandboxTests(unittest.TestCase):
     """Verify shell commands cannot escape the declared writable paths."""
 
-    def test_linked_worktree_metadata_is_denied_without_exposing_siblings(self) -> None:
+    def test_linked_worktree_metadata_does_not_expose_siblings(self) -> None:
         with TemporaryDirectory() as temporary:
             base = Path(temporary)
+            base.chmod(0o700)
             repo, worktree, state = base / "repo", base / "linked", base / "state"
             repo.mkdir()
             state.mkdir()
@@ -185,6 +188,7 @@ class ExecutionSandboxTests(unittest.TestCase):
                 ["config", "user.name", "Fixture"],
                 ["config", "user.email", "fixture@example.invalid"],
                 ["commit", "--allow-empty", "-qm", "fixture"],
+                ["remote", "add", "origin", "https://example.test/repo.git"],
                 ["worktree", "add", "-q", "-b", "fixture", str(worktree)],
             ):
                 subprocess.run(["git", "-C", str(repo), *arguments], check=True)  # noqa: S603, S607
@@ -203,6 +207,13 @@ class ExecutionSandboxTests(unittest.TestCase):
                 ],
                 check=True,
             )
+            repo.chmod(0o700)
+            worktree.chmod(0o700)
+            for directory, _directories, files in os.walk(repo / ".git"):
+                Path(directory).chmod(0o700)
+                for name in files:
+                    (Path(directory) / name).chmod(0o600)
+            (worktree / ".git").chmod(0o600)
             descriptor = os.open(worktree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 args = argparse.Namespace(
@@ -220,8 +231,15 @@ class ExecutionSandboxTests(unittest.TestCase):
                     _envelope_write_scope=[],
                     _envelope_git_metadata=True,
                 )
-                with self.assertRaisesRegex(RuntimeError, "scoped Git metadata projection"):
-                    sandboxed_envelope_command(args)
+                result = subprocess.run(  # noqa: S603
+                    sandboxed_envelope_command(args),
+                    pass_fds=(descriptor,),
+                    capture_output=True,
+                    check=False,
+                    timeout=30,
+                )
+                self.assertEqual(0, result.returncode, result.stderr.decode())
+                self.assertEqual(b"true\n", result.stdout)
             finally:
                 os.close(descriptor)
 
@@ -254,6 +272,245 @@ class ExecutionSandboxTests(unittest.TestCase):
                 )
                 self.assertEqual(0, result.returncode, result.stderr.decode())
                 self.assertEqual(b"productstatesource", result.stdout)
+            finally:
+                os.close(descriptor)
+
+    def test_sandbox_helper_cleans_projection_when_command_finishes(self) -> None:
+        from tools.execution_envelope import _run_sandbox_helper
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / ".git").touch()
+            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            projection = unittest.mock.Mock()
+            process = unittest.mock.Mock()
+            process.wait.return_value = 0
+            process.poll.return_value = 0
+            payload = {
+                "command": ["bwrap"],
+                "specification": {
+                    "root": str(root),
+                    "root_fd": descriptor,
+                    "mounts": [
+                        {
+                            "relative": ".git",
+                            "source": str(root / ".git"),
+                            "destination": "/worktree/.git",
+                            "mode": "--ro-bind",
+                        }
+                    ],
+                    "linked_projection": True,
+                    "branch": "selected",
+                },
+            }
+            argv = ["helper", str(root), json.dumps(payload), "--", "true"]
+            try:
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch(
+                        "tools.execution_envelope.linked_git_projection.open_projection"
+                    ) as open_git,
+                    patch("tools.linked_git_projection.subprocess.Popen", return_value=process),
+                    self.assertRaises(SystemExit) as result,
+                ):
+                    open_git.return_value = projection, root / ".git"
+                    _run_sandbox_helper()
+                self.assertEqual(0, result.exception.code)
+                open_git.assert_called_once_with(descriptor, "selected")
+                projection.cleanup.assert_called_once()
+            finally:
+                os.close(descriptor)
+
+    def test_sandbox_helper_retains_projection_after_failed_child(self) -> None:
+        from tools.execution_envelope import _run_sandbox_helper
+
+        old_int, old_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGINT, old_int)
+        self.addCleanup(signal.signal, signal.SIGTERM, old_term)
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / ".git").touch()
+            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            projection = unittest.mock.Mock()
+            process = unittest.mock.Mock()
+            process.wait.side_effect = [RuntimeError("fixture failure"), 0]
+            process.poll.return_value = None
+            read_fd, write_fd = os.pipe()
+            payload = {
+                "command": ["bwrap"],
+                "specification": {
+                    "root": str(root),
+                    "root_fd": descriptor,
+                    "mounts": [
+                        {
+                            "relative": ".git",
+                            "source": str(root / ".git"),
+                            "destination": "/worktree/.git",
+                            "mode": "--ro-bind",
+                        }
+                    ],
+                    "linked_projection": True,
+                    "credential_fd": read_fd,
+                    "branch": "selected",
+                },
+            }
+            argv = ["helper", str(root), json.dumps(payload), "--", "true"]
+            try:
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch(
+                        "tools.execution_envelope.linked_git_projection.open_projection"
+                    ) as open_git,
+                    patch(
+                        "tools.linked_git_projection.subprocess.Popen", return_value=process
+                    ) as popen,
+                    self.assertRaises(SystemExit) as stopped,
+                ):
+                    open_git.return_value = projection, root / ".git"
+                    _run_sandbox_helper()
+                self.assertIn(read_fd, popen.call_args.kwargs["pass_fds"])
+                process.kill.assert_called_once()
+                self.assertEqual(125, stopped.exception.code)
+                projection.cleanup.assert_not_called()
+            finally:
+                os.close(descriptor)
+                os.close(read_fd)
+                os.close(write_fd)
+
+    def test_sandbox_helper_reports_unconfirmed_child_and_retains_projection(self) -> None:
+        from tools.execution_envelope import _run_sandbox_helper
+        from tools.linked_git_projection import REAP_UNCONFIRMED_EXIT
+
+        old_int, old_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGINT, old_int)
+        self.addCleanup(signal.signal, signal.SIGTERM, old_term)
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / ".git").touch()
+            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            projection = unittest.mock.Mock()
+            process = unittest.mock.Mock()
+            process.poll.return_value = None
+            process.wait.side_effect = [RuntimeError("fixture"), subprocess.TimeoutExpired("x", 5)]
+            payload = {
+                "command": ["bwrap"],
+                "specification": {
+                    "root": str(root),
+                    "root_fd": descriptor,
+                    "mounts": [],
+                    "linked_projection": True,
+                },
+            }
+            try:
+                with (
+                    patch.object(sys, "argv", ["helper", str(root), json.dumps(payload), "--"]),
+                    patch(
+                        "tools.execution_envelope.linked_git_projection.open_projection",
+                        return_value=(projection, root / ".git"),
+                    ),
+                    patch("tools.linked_git_projection.subprocess.Popen", return_value=process),
+                    self.assertRaises(SystemExit) as result,
+                ):
+                    _run_sandbox_helper()
+                self.assertEqual(REAP_UNCONFIRMED_EXIT, result.exception.code)
+                projection.cleanup.assert_not_called()
+            finally:
+                os.close(descriptor)
+
+    def test_sandbox_helper_validates_arguments_and_required_checkout_descriptor(self) -> None:
+        from tools.execution_envelope import _run_sandbox_helper
+
+        with (
+            patch.object(sys, "argv", ["helper"]),
+            self.assertRaisesRegex(RuntimeError, "arguments are invalid"),
+        ):
+            _run_sandbox_helper()
+        payload = {
+            "command": ["bwrap"],
+            "specification": {
+                "root": "/unused",
+                "root_fd": None,
+                "mounts": [],
+                "linked_projection": True,
+            },
+        }
+        with (
+            patch.object(sys, "argv", ["helper", "/unused", json.dumps(payload), "--"]),
+            self.assertRaisesRegex(RuntimeError, "inherited checkout descriptor"),
+        ):
+            _run_sandbox_helper()
+
+    def test_sandbox_helper_rejects_linked_full_root_and_cleans_projection(self) -> None:
+        from tools.execution_envelope import _run_sandbox_helper
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            projection = unittest.mock.Mock()
+            payload = {
+                "command": ["bwrap"],
+                "specification": {
+                    "root": str(root),
+                    "root_fd": descriptor,
+                    "linked_projection": True,
+                    "mounts": [{"relative": "product/."}],
+                },
+            }
+            try:
+                with (
+                    patch.object(sys, "argv", ["helper", str(root), json.dumps(payload), "--"]),
+                    patch(
+                        "tools.execution_envelope.linked_git_projection.open_projection"
+                    ) as open_git,
+                    self.assertRaisesRegex(RuntimeError, "cannot mount the full checkout root"),
+                ):
+                    open_git.return_value = projection, root / ".git"
+                    _run_sandbox_helper()
+                projection.cleanup.assert_called_once()
+            finally:
+                os.close(descriptor)
+
+    def test_sandbox_helper_continues_if_runtime_sources_are_missing(self) -> None:
+        from tools.execution_envelope import _open_path, _run_sandbox_helper
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / ".git").touch()
+            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            projection = unittest.mock.Mock()
+            process = unittest.mock.Mock()
+            process.wait.return_value = 0
+            process.poll.return_value = 0
+            payload = {
+                "command": ["bwrap"],
+                "specification": {
+                    "root": str(root),
+                    "root_fd": descriptor,
+                    "mounts": [],
+                    "network": True,
+                    "linked_projection": True,
+                },
+            }
+
+            def open_optional(path: Path, *, directory: bool = False) -> int:
+                if path == Path("/usr/lib64") or str(path).startswith("/etc/"):
+                    raise FileNotFoundError(path)
+                return _open_path(path, directory=directory)
+
+            try:
+                with (
+                    patch.object(sys, "argv", ["helper", str(root), json.dumps(payload), "--"]),
+                    patch("tools.execution_envelope._open_path", side_effect=open_optional),
+                    patch(
+                        "tools.execution_envelope.linked_git_projection.open_projection"
+                    ) as open_git,
+                    patch("tools.linked_git_projection.subprocess.Popen", return_value=process),
+                    self.assertRaises(SystemExit) as result,
+                ):
+                    open_git.return_value = projection, root / ".git"
+                    _run_sandbox_helper()
+                self.assertEqual(0, result.exception.code)
+                projection.cleanup.assert_called_once()
             finally:
                 os.close(descriptor)
 
@@ -293,7 +550,7 @@ class ExecutionSandboxTests(unittest.TestCase):
                         self.assertEqual("ok\n", (root / "out" / "result").read_text())
 
     @unittest.skipUnless(shutil.which("openssl"), "openssl is required for local TLS")
-    def test_publication_git_https_uses_fd_credentials_in_real_sandbox(self) -> None:
+    def test_publication_git_https_uses_fd_credentials_in_real_sandbox(self) -> None:  # noqa: C901
         fixture_value = b"fixture-token"
         observed: list[str] = []
         expected = "Basic " + base64.b64encode(b"fixture:" + fixture_value).decode()
@@ -348,6 +605,40 @@ class ExecutionSandboxTests(unittest.TestCase):
                 ["commit", "--allow-empty", "-qm", "fixture"],
             ):
                 subprocess.run(["git", "-C", str(product), *arguments], check=True)  # noqa: S603, S607
+            linked = base / "linked"
+            subprocess.run(  # noqa: S603
+                [
+                    shutil.which("git") or "",
+                    "-C",
+                    str(product),
+                    "worktree",
+                    "add",
+                    "-qb",
+                    "linked",
+                    str(linked),
+                ],
+                check=True,
+            )
+            subprocess.run(  # noqa: S603
+                [
+                    shutil.which("git") or "",
+                    "-C",
+                    str(product),
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://example.test/repo.git",
+                ],
+                check=True,
+            )
+            base.chmod(0o700)
+            product.chmod(0o700)
+            linked.chmod(0o700)
+            (linked / ".git").chmod(0o600)
+            for directory, _directories, files in os.walk(product / ".git"):
+                Path(directory).chmod(0o700)
+                for name in files:
+                    (Path(directory) / name).chmod(0o600)
             (state / "tools").mkdir(parents=True)
             helper = Path(__file__).resolve().parents[1] / "tools" / "credential_exec.py"
             shutil.copy2(helper, state / "tools" / "credential_exec.py")
@@ -395,7 +686,7 @@ class ExecutionSandboxTests(unittest.TestCase):
             server.socket = context.wrap_socket(server.socket, server_side=True)
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
-            root_fd = os.open(product, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            root_fd = os.open(linked, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             read_fd, write_fd = os.pipe()
             try:
                 os.write(write_fd, fixture_value + b"\n")
@@ -413,7 +704,7 @@ class ExecutionSandboxTests(unittest.TestCase):
                     ],
                     command_class="git-publication",
                     credential_fd=read_fd,
-                    _envelope_worktree=str(product),
+                    _envelope_worktree=str(linked),
                     _envelope_worktree_fd=root_fd,
                     _envelope_state_root=str(state),
                     _envelope_read_scope=["state:tools/gh"],
@@ -429,17 +720,49 @@ class ExecutionSandboxTests(unittest.TestCase):
                 payload["command"].extend(["--setenv", "SSL_CERT_FILE", fixture_ca])
                 payload["command"].extend(["--setenv", "GIT_SSL_CAINFO", fixture_ca])
                 command[4] = json.dumps(payload)
-                result = subprocess.run(  # noqa: S603
-                    command,
-                    pass_fds=(root_fd, read_fd),
-                    capture_output=True,
-                    check=False,
-                    timeout=20,
-                )
-                self.assertIn(expected, observed, result.stderr.decode())
-                self.assertTrue(posted, result.stderr.decode())
-                self.assertEqual(0, result.returncode, result.stderr.decode())
-                self.assertNotIn(fixture_value, result.stdout + result.stderr)
+                for checkout in (linked, product):
+                    with self.subTest(checkout=checkout.name):
+                        observed.clear()
+                        posted.clear()
+                        checkout_fd = (
+                            root_fd
+                            if checkout == linked
+                            else os.open(product, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                        )
+                        token_fd = read_fd
+                        if checkout == product:
+                            token_fd, new_write_fd = os.pipe()
+                            os.write(new_write_fd, fixture_value + b"\n")
+                            os.close(new_write_fd)
+                            args._envelope_worktree = str(product)
+                            args._envelope_worktree_fd = checkout_fd
+                            args.credential_fd = token_fd
+                            args.command[2] = str(token_fd)
+                            command = sandboxed_envelope_command(args)
+                            payload = json.loads(command[4])
+                            payload["command"].extend(
+                                ["--setenv", "PATH", "/worktree/state/tools:/usr/bin"]
+                            )
+                            payload["command"].extend(["--ro-bind", str(cert), fixture_ca])
+                            payload["command"].extend(["--setenv", "SSL_CERT_FILE", fixture_ca])
+                            payload["command"].extend(["--setenv", "GIT_SSL_CAINFO", fixture_ca])
+                            command[4] = json.dumps(payload)
+                        try:
+                            result = subprocess.run(  # noqa: S603
+                                command,
+                                pass_fds=(checkout_fd, token_fd),
+                                capture_output=True,
+                                check=False,
+                                timeout=20,
+                            )
+                            self.assertIn(expected, observed, result.stderr.decode())
+                            self.assertTrue(posted, result.stderr.decode())
+                            self.assertEqual(0, result.returncode, result.stderr.decode())
+                            self.assertNotIn(fixture_value, result.stdout + result.stderr)
+                        finally:
+                            if checkout == product:
+                                os.close(checkout_fd)
+                                os.close(token_fd)
             finally:
                 os.close(root_fd)
                 os.close(read_fd)

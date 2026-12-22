@@ -4,18 +4,22 @@
 
 from __future__ import annotations
 
+import ctypes
 import datetime as dt
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import stat
 import sys
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from tools import linked_git_projection
 
 TASK = re.compile(r"^AR-[0-9]{4}$")
 REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{2,255}$")
@@ -25,6 +29,7 @@ COMMAND_CLASSES = frozenset({"read", "test", "source-write", "git-publication"})
 CAPABILITY_KEYS = frozenset({"git_metadata", "network"})
 ROOT_NAMES = frozenset({"product", "state", "source"})
 ROOT_SELECTORS = {"product-root": "product", "state-root": "state", "source-root": "source"}
+prepare_linked_checkpoint = linked_git_projection.prepare_checkpoint
 
 
 @dataclass(frozen=True)
@@ -758,11 +763,10 @@ def sandboxed_envelope_command(args: Any) -> list[str]:  # noqa: C901
         source_root=Path(source_root) if isinstance(source_root, str) else None,
         product_rooted=publication_cwd,
     )
-    if git_metadata and (root / ".git").is_file():
-        raise RuntimeError(
-            "linked worktree publication requires a scoped Git metadata projection; "
-            "use an independently cloned repository until that projection is available"
-        )
+    linked_projection = git_metadata and (root / ".git").is_file()
+    args._envelope_linked_projection = linked_projection
+    if linked_projection and (type(root_fd) is not int or root_fd < 0):
+        raise RuntimeError("linked worktree publication requires a descriptor-bound checkout")
     if credential_fd is not None:
         if not isinstance(state_root, str):
             raise RuntimeError("credential handoff requires the trusted state root")
@@ -776,6 +780,8 @@ def sandboxed_envelope_command(args: Any) -> list[str]:  # noqa: C901
             (Path(relative) if relative.startswith("/") else Path("/worktree") / relative).parents
         )
     command = sandbox_base_command(network=getattr(args, "_envelope_network", False))
+    if linked_projection:
+        command.append("--unshare-pid")
     command.extend(["--symlink", "usr/bin", "/bin"])
     if getattr(args, "_envelope_network", False):
         command.extend(
@@ -812,6 +818,10 @@ def sandboxed_envelope_command(args: Any) -> list[str]:  # noqa: C901
         ],
         "network": bool(getattr(args, "_envelope_network", False)),
         "cwd": "/worktree/product" if publication_cwd else "/worktree",
+        "linked_projection": linked_projection,
+        "credential_fd": credential_fd,
+        "branch": getattr(args, "_envelope_branch", None),
+        "expected_head": getattr(args, "_envelope_expected_head", None),
     }
     launcher = (
         "import sys; sys.path.insert(0, sys.argv[1]); "
@@ -1029,10 +1039,48 @@ def _run_sandbox_helper() -> None:  # noqa: C901 -- descriptor-bound sandbox set
     payload = json.loads(sys.argv[2])
     command = [str(item) for item in payload["command"]]
     specification = payload["specification"]
+    coordinator_pid = specification.get("coordinator_pid")
+    completion_fd = specification.get("completion_fd")
+    if coordinator_pid is not None:
+        _bind_coordinator_lifetime(coordinator_pid)
     root = Path(specification["root"])
     root_fd = specification.get("root_fd")
     opened: list[int] = []
+    projection = None
+    retain_projection = False
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
     try:
+        if specification.get("linked_projection"):
+            if type(root_fd) is not int or root_fd < 0:
+                raise RuntimeError(
+                    "linked Git projection requires an inherited checkout descriptor"
+                )
+            credential_fd = specification.get("credential_fd")
+            if type(credential_fd) is int:
+                os.set_inheritable(credential_fd, False)
+            projection_parent = specification.get("projection_parent")
+            if projection_parent is None:
+                projection, gitdir = linked_git_projection.open_projection(
+                    root_fd, specification.get("branch")
+                )
+            else:
+                projection, gitdir = linked_git_projection.open_projection(
+                    root_fd,
+                    specification.get("branch"),
+                    parent=projection_parent,
+                    expected_head=specification.get("expected_head"),
+                )
+            if any(mount["relative"] in {"product/.", "."} for mount in specification["mounts"]):
+                raise RuntimeError(
+                    "linked Git publication cannot mount the full checkout root; "
+                    "declare individual product paths or use an independent private clone"
+                )
+            if type(credential_fd) is int:
+                os.set_inheritable(credential_fd, True)
+            for mount in specification["mounts"]:
+                if mount["relative"] in {".git", "product/.git"}:
+                    mount["source"] = str(gitdir)
         for runtime_source, runtime_destination in (
             ("/usr", "/usr"),
             ("/usr/lib", "/lib"),
@@ -1089,11 +1137,60 @@ def _run_sandbox_helper() -> None:  # noqa: C901 -- descriptor-bound sandbox set
         bwrap = shutil.which("bwrap")
         if bwrap is None:
             raise RuntimeError("execution envelope sandbox requires bubblewrap (bwrap)")
-        os.execvpe(bwrap, command, os.environ)  # noqa: S606
+        if projection is None:
+            os.execvpe(bwrap, command, os.environ)  # noqa: S606
+
+        def terminate(_signal: int, _frame: Any) -> None:
+            raise SystemExit(128 + _signal)
+
+        signal.signal(signal.SIGTERM, terminate)
+        signal.signal(signal.SIGINT, terminate)
+        credential_fd = specification.get("credential_fd")
+        inherited = (*opened, credential_fd) if type(credential_fd) is int else tuple(opened)
+        with linked_git_projection.owned_child(
+            command, pass_fds=inherited, unconfirmed_descendants=True
+        ) as child:
+            raise SystemExit(child.wait())
+    except linked_git_projection.ReapUnconfirmedError as error:
+        retain_projection = True
+        print(str(error), file=sys.stderr)
+        raise SystemExit(linked_git_projection.REAP_UNCONFIRMED_EXIT) from error
     finally:
-        for fd in opened:
-            with suppress(OSError):
-                os.close(fd)
+        cleanup_complete = False
+        try:
+            for fd in opened:
+                with suppress(OSError):
+                    os.close(fd)
+            if projection is not None and not retain_projection:
+                projection.cleanup()
+            if coordinator_pid is not None and not retain_projection:
+                with suppress(FileNotFoundError):
+                    shutil.rmtree(specification["projection_parent"])
+            cleanup_complete = not retain_projection
+        finally:
+            signal.signal(signal.SIGINT, previous_int)
+            signal.signal(signal.SIGTERM, previous_term)
+        if cleanup_complete and type(completion_fd) is int:
+            os.write(completion_fd, b"C")
+            os.close(completion_fd)
+
+
+def _bind_coordinator_lifetime(expected_pid: object) -> None:
+    """Terminate the helper if its original coordinator disappears on Linux."""
+    if type(expected_pid) is not int or expected_pid <= 1:
+        raise RuntimeError("linked publication coordinator identity is invalid")
+
+    def terminate(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    libc = ctypes.CDLL(None, use_errno=True)
+    # PR_SET_PDEATHSIG binds to the creating thread; compare PPID after setting
+    # it to close the race where that parent died before this helper started.
+    if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0:
+        raise RuntimeError("cannot bind linked publication helper to its coordinator")
+    if os.getppid() != expected_pid:
+        raise RuntimeError("linked publication coordinator exited before helper startup")
 
 
 def envelope_scope_path(root: Path, relative: str) -> Path:

@@ -204,9 +204,44 @@ mounts only the admitted worktree metadata (`.git`) read-only and shares the cal
 Credential-helper publication runs from `/worktree/product`; other commands retain `/worktree` as
 their working directory, including legacy unqualified paths. In credential-helper publication,
 unqualified product scopes are mounted relative to that product working directory; explicitly
-qualified state and source scopes remain at their respective roots. Linked worktrees are rejected for Git
-publication because their shared Git directory contains other worktrees and cannot be mounted without
-widening access. Scoped linked-worktree publication is tracked by issue 1331.
+qualified state and source scopes remain at their respective roots. For a linked worktree, the
+coordinator requires a task checkpoint at the reviewed commit and builds an ephemeral, read-only
+Git metadata projection containing only that commit and its reachable objects, with a single
+credential-free HTTPS origin. The selected branch must still point to the checkpoint. Git-compatible
+HEAD and branch locks fence cooperating Git writers until the command exits; they do not prevent
+direct writes by another process with the same user privileges. Stop such writers before publication.
+Sibling refs, objects
+unreachable from the selected branch, and shared Git configuration are not mounted into the
+publication sandbox. The reachable branch history is visible as Git metadata even when individual
+worktree paths are not in the file read scope. Detached or packed branch refs, shallow or partial
+clones, alternate object stores, the projects directory, checkout roots and selected Git metadata or
+object files and directories not owned by the caller or writable by other users or carrying extended
+attributes, hard-linked object files or object stores crossing filesystem boundaries, non-SHA-1
+formats, and nonstandard origins currently fail closed; projection packs are limited to 256 MiB.
+Linked publication does not admit a full product-root mount: it would overlay the checkout’s
+`.git` pointer and prevent replacement by isolated metadata. Declare individual product paths,
+or use an independently reviewed private clone when full-root access is necessary.
+Git repositories created with group-writable modes commonly trigger this refusal. A private copy
+of metadata alone is not authoritative when another user can replace the source during copying.
+Stop other writers and use a separately reviewed private clone, or, only when you own all affected
+paths and shared access is not needed, remove group/other write permission from the checkout and
+the Git metadata tree. Do not silently change permissions on a shared repository. Retry only after
+verifying the exact authorized branch and commit. Independent Git metadata mounts may
+expose all local history and objects; grant Git metadata only when the exposed content is authorized.
+
+A linked publication helper is bound to the coordinator process on Linux; when that coordinator
+dies, the helper terminates its sandbox and cleans its private projection. An uncatchable crash or
+cleanup failure may still leave the linked worktree `HEAD.lock`, its selected branch `.lock`, or a
+private `.handoff-git-parent-*` temporary directory. Do not remove these while the coordinator or
+its sandbox descendants are alive. After confirming that the owner and all descendants have exited,
+inspect the exact worktree and branch, preserve any required evidence, and remove only the stale
+lockfiles and temporary directory belonging to that failed invocation before retrying.
+If the helper reports that child termination could not be confirmed, the coordinator deliberately
+retains both Git lockfiles and the private projection. Treat this as a recovery condition, not a
+successful command: inspect and stop any surviving helper or sandbox processes before removing them.
+An interrupted or timed-out linked publication also requires this recovery, even when the helper
+itself exited: detached sandbox descendants may not have finished shutting down. Its execution
+fence remains unresolved until recovery establishes the outcome.
 
 For a task not yet bound to a worktree, create an independent clone as a direct child of the configured
 `projects_root`, check out the intended task branch and exact reviewed commit, claim the task, then
