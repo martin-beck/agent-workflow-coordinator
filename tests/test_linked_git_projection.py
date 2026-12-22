@@ -31,6 +31,11 @@ from tools.linked_git_projection import (
 
 
 class OriginTests(unittest.TestCase):
+    def setUp(self) -> None:
+        old_int, old_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGINT, old_int)
+        self.addCleanup(signal.signal, signal.SIGTERM, old_term)
+
     def test_child_spawn_defers_termination_until_owned(self) -> None:
         from tools import linked_git_projection
 
@@ -199,11 +204,13 @@ class OriginTests(unittest.TestCase):
                 for failure in (subprocess.TimeoutExpired(command, 1), KeyboardInterrupt()):
                     with self.subTest(failure=type(failure).__name__):
                         child = unittest.mock.Mock(pid=1234)
+                        child.returncode = None
                         child.wait.side_effect = [failure, -9]
                         with (
                             patch("tools.linked_git_projection.publication_fence"),
                             patch("tools.credential_handoff.subprocess.Popen", return_value=child),
                             patch("tools.credential_handoff.os.killpg") as kill,
+                            patch("tools.credential_handoff.os.waitid", return_value=None),
                             patch("tools.credential_handoff.time.monotonic", side_effect=[0, 0, 2]),
                             self.assertRaises(linked_git_projection.ReapUnconfirmedError),
                         ):
@@ -240,6 +247,7 @@ class OriginTests(unittest.TestCase):
                 command = ["python", "-c", "pass", "root", json.dumps({"specification": {}})]
                 child = unittest.mock.Mock(pid=1234)
                 events: list[str] = []
+                child.returncode = None
 
                 @contextmanager
                 def fence(*_args: object, recorded: list[str] = events) -> Iterator[None]:
@@ -264,6 +272,7 @@ class OriginTests(unittest.TestCase):
                     with (
                         patch("tools.linked_git_projection.publication_fence", fence),
                         patch("tools.credential_handoff.subprocess.Popen", side_effect=spawn),
+                        patch("tools.credential_handoff.os.waitid", return_value=None),
                         patch(
                             "tools.credential_handoff.os.killpg",
                             side_effect=lambda *_, recorded=events: recorded.append("kill"),
@@ -274,6 +283,35 @@ class OriginTests(unittest.TestCase):
                     self.assertEqual(["spawn", "kill", "reap", "unlock"], events)
                 finally:
                     os.close(descriptor)
+
+    def test_interruption_after_wait_never_signals_reused_process_group(self) -> None:
+        from tools import credential_handoff, linked_git_projection
+
+        child = unittest.mock.Mock(pid=1234)
+        child.returncode = None
+
+        def reaped(**_kwargs: object) -> int:
+            child.returncode = 0
+            os.kill(os.getpid(), signal.SIGTERM)
+            return 0
+
+        child.wait.side_effect = reaped
+        old_int, old_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+        try:
+            with (
+                patch("tools.credential_handoff.subprocess.Popen", return_value=child),
+                patch("tools.credential_handoff.os.killpg") as kill,
+                patch("tools.credential_handoff.os.waitid") as observe,
+                self.assertRaises(linked_git_projection.ReapUnconfirmedError),
+            ):
+                credential_handoff._run_linked_helper(
+                    ["fixture"], 10, argparse.Namespace(_envelope_worktree="."), ()
+                )
+        finally:
+            signal.signal(signal.SIGINT, old_int)
+            signal.signal(signal.SIGTERM, old_term)
+        kill.assert_not_called()
+        observe.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux signals")
     def test_coordinator_interruptions_reap_helper_before_unlocking(self) -> None:
@@ -539,6 +577,9 @@ class OriginTests(unittest.TestCase):
 
 class LinkedProjectionTests(unittest.TestCase):
     def setUp(self) -> None:
+        old_int, old_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGINT, old_int)
+        self.addCleanup(signal.signal, signal.SIGTERM, old_term)
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
@@ -681,6 +722,7 @@ class LinkedProjectionTests(unittest.TestCase):
         )
         command = ["python", "-c", "pass", "root", json.dumps({"specification": {}})]
         child = unittest.mock.Mock(pid=1234)
+        child.returncode = None
         child.wait.side_effect = [KeyboardInterrupt(), subprocess.TimeoutExpired(command, 5)]
         real_popen = subprocess.Popen
 
@@ -692,9 +734,75 @@ class LinkedProjectionTests(unittest.TestCase):
         with (
             patch("tools.credential_handoff.subprocess.Popen", side_effect=spawn),
             patch("tools.credential_handoff.os.killpg"),
+            patch("tools.credential_handoff.os.waitid", return_value=None),
             self.assertRaisesRegex(linked_git_projection.ReapUnconfirmedError, "unconfirmed"),
         ):
             credential_handoff.run_envelope_subprocess(command, 30, args)
+        self.assertTrue((self.repo / ".git/worktrees/worktree/HEAD.lock").exists())
+        self.assertTrue((self.repo / ".git/refs/heads/selected.lock").exists())
+
+    def test_repeated_signal_during_top_level_restore_preserves_fence(self) -> None:
+        from tools import credential_handoff, linked_git_projection
+
+        args = argparse.Namespace(
+            _envelope_worktree_fd=self.descriptor,
+            _envelope_worktree=str(self.worktree),
+            _envelope_linked_projection=True,
+            _envelope_branch="selected",
+            _envelope_expected_head=self.git("rev-parse", "selected").strip(),
+        )
+        command = ["python", "-c", "pass", "root", json.dumps({"specification": {}})]
+        parent = self.base / "projection-parent"
+        parent.mkdir()
+        child = unittest.mock.Mock(pid=1234)
+        child.returncode = None
+        armed = False
+        real_signal = signal.signal
+        real_popen = subprocess.Popen
+        old_int, old_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+
+        def terminate(signum: int, _frame: object) -> None:
+            raise SystemExit(128 + signum)
+
+        def wait(**_kwargs: object) -> int:
+            nonlocal armed
+            if not armed:
+                armed = True
+                (parent / "projected-data").touch()
+                raise KeyboardInterrupt
+            return -9
+
+        def restore(signum: int, handler: object) -> object:
+            nonlocal armed
+            result = real_signal(signum, handler)  # type: ignore[arg-type]
+            if armed and signum == signal.SIGTERM and handler is terminate:
+                armed = False
+                os.kill(os.getpid(), signal.SIGTERM)
+            return result
+
+        child.wait.side_effect = wait
+
+        def spawn(*popen_args: object, **kwargs: object) -> object:
+            if kwargs.get("start_new_session"):
+                return child
+            return real_popen(*popen_args, **kwargs)  # type: ignore[call-overload]
+
+        real_signal(signal.SIGTERM, terminate)
+        try:
+            with (
+                patch("tools.credential_handoff.tempfile.mkdtemp", return_value=str(parent)),
+                patch("tools.credential_handoff.subprocess.Popen", side_effect=spawn),
+                patch("tools.credential_handoff.os.killpg"),
+                patch("tools.credential_handoff.os.waitid", return_value=None),
+                patch("signal.signal", side_effect=restore),
+                self.assertRaises(linked_git_projection.ReapUnconfirmedError),
+            ):
+                credential_handoff.run_envelope_subprocess(command, 30, args)
+        finally:
+            real_signal(signal.SIGINT, old_int)
+            real_signal(signal.SIGTERM, old_term)
+        self.assertTrue(armed, "unsafe signal handlers must not be restored on uncertain cleanup")
+        self.assertTrue((parent / "projected-data").exists())
         self.assertTrue((self.repo / ".git/worktrees/worktree/HEAD.lock").exists())
         self.assertTrue((self.repo / ".git/refs/heads/selected.lock").exists())
 

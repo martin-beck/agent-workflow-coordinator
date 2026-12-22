@@ -91,6 +91,7 @@ def _run_linked_helper(  # noqa: C901 -- signal ownership must surround the enti
     previous_term = signal.getsignal(signal.SIGTERM)
     original_timeout = timeout
     completed = False
+    retain_fence = False
     signal.signal(signal.SIGINT, defer)
     try:
         signal.signal(signal.SIGTERM, defer)
@@ -122,29 +123,32 @@ def _run_linked_helper(  # noqa: C901 -- signal ownership must surround the enti
             return subprocess.CompletedProcess(command, returncode)
         except BaseException:
             if process is not None and not completed:
+                retain_fence = True
+                # wait() and signaling the numeric process group must not race.
+                # Observe without reaping: an exited helper keeps its PID pinned
+                # until wait(), while a live child pins it until killpg().
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError as error:
-                    raise linked_git_projection.ReapUnconfirmedError(
-                        "cannot stop linked publication helper; "
-                        "preserve locks and projection and inspect running processes"
-                    ) from error
-                try:
-                    process.wait(timeout=5)
+                    if process.returncode is None:
+                        observed = os.waitid(
+                            os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+                        )
+                        if observed is None:
+                            with suppress(ProcessLookupError):
+                                os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=5)
                 except (OSError, subprocess.TimeoutExpired) as error:
                     raise linked_git_projection.ReapUnconfirmedError(
                         "linked publication helper termination is unconfirmed; "
                         "preserve locks and projection and inspect running processes"
                     ) from error
-            if process is not None and not completed:
                 raise linked_git_projection.ReapUnconfirmedError(
                     "linked publication interrupted; sandbox descendant termination "
                     "is unconfirmed; preserve locks and projection and inspect running processes"
                 ) from None
             raise
         finally:
-            signal.signal(signal.SIGTERM, previous_term)
+            if not retain_fence:
+                signal.signal(signal.SIGTERM, previous_term)
     finally:
-        signal.signal(signal.SIGINT, previous_int)
+        if not retain_fence:
+            signal.signal(signal.SIGINT, previous_int)
