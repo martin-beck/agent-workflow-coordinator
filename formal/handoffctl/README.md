@@ -105,12 +105,14 @@ recovery requires the exact record for its reserved execution. It does not model
 beyond that identity.
 
 Unbound `run` calls may additionally use the retry circuit. It reserves a privacy-safe command
-identity slot under the task lock before launch and resolves it after child completion, but only at
-the revision immediately following slot creation; an intervening mutation leaves the result
-stale. Slots have a durable bounded expiry. A child crash, interrupt, or command-result recording
+identity slot under the task lock before launch and resolves the exact slot after child completion
+while the owning claim and slot are live. Concurrent intervening revisions do not invalidate that
+identity. A bounded completion receipt and optional autonomy accounting commit with slot resolution;
+the privacy-safe local command journal remains separate. Slots have a durable bounded expiry.
+A child crash, interrupt, or command-result recording
 fault leaves an auditable abandoned slot which a later launch retires only after expiry, so it
 cannot exhaust the retry window permanently. Expired-claim recovery rejects live unbound slots.
-`HandoffctlRetryCircuit.tla` models owner and revision fencing, bounded slots, stale-result
+`HandoffctlRetryCircuit.tla` models owner and claim-expiry fencing, bounded slots, exact-slot
 rejection, expiry cleanup, expired-claim recovery, and fresh held-command recovery series. Bound
 envelope runs do not use these slots and retain their execution-fence sequencing.
 

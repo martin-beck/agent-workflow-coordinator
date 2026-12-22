@@ -3985,7 +3985,7 @@ class HandoffTest(unittest.TestCase):
             )
         latest = CORE.latest_session(CORE.ROOT, "AR-0001")
         self.assertEqual("run", latest["trigger"])
-        self.assertEqual(5, latest["task_revision"])
+        self.assertEqual(4, latest["task_revision"])
         with (
             patch("builtins.print") as output,
             patch.object(CORE, "validate", return_value=[]),
@@ -4001,7 +4001,7 @@ class HandoffTest(unittest.TestCase):
         empty_note = argparse.Namespace(
             task="AR-0001",
             owner="worker-a",
-            expected_revision=5,
+            expected_revision=4,
             status=None,
             priority=None,
             summary=None,

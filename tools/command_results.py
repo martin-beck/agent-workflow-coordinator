@@ -22,6 +22,7 @@ def append_file(
     returncode: int,
     classification: str,
     recorded_at: str,
+    reservation_id: str | None = None,
 ) -> None:
     """Fsync a privacy-safe local result before any fallible post-command work."""
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -33,6 +34,10 @@ def append_file(
         "returncode": returncode,
         "classification": classification,
     }
+    if reservation_id is not None:
+        if not re.fullmatch(r"[0-9a-f]{32}", reservation_id):
+            raise ValueError("command result reservation is invalid")
+        record["reservation_id"] = reservation_id
     path = runtime / "command-results.jsonl"
     descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
     with os.fdopen(descriptor, "ab") as stream:
@@ -53,8 +58,15 @@ def load_file(runtime: Path) -> list[Meta]:
             record = json.loads(line)
         except json.JSONDecodeError as error:
             raise RuntimeError(f"invalid command journal line {number}") from error
-        if not isinstance(record, dict) or set(record) != required:
+        if not isinstance(record, dict) or set(record) not in (
+            required,
+            required | {"reservation_id"},
+        ):
             raise RuntimeError(f"invalid command journal line {number}")
+        if "reservation_id" in record and not re.fullmatch(
+            r"[0-9a-f]{32}", str(record["reservation_id"])
+        ):
+            raise RuntimeError(f"invalid command journal reservation at line {number}")
         if not re.fullmatch(r"[0-9a-f]{64}", str(record["argv_sha256"])):
             raise RuntimeError(f"invalid command journal digest at line {number}")
         if not isinstance(record["returncode"], int):
@@ -71,8 +83,9 @@ def append_backend(
     command_hash: str,
     returncode: int,
     timed_out: bool,
+    reservation_id: str | None = None,
 ) -> None:
-    backend.append_command_result(
+    values = (
         task_id,
         owner,
         command_hash,
@@ -80,3 +93,7 @@ def append_backend(
         "SUBPROCESS_TIMEOUT" if timed_out else "EXIT",
         now(),
     )
+    if reservation_id is None:
+        backend.append_command_result(*values)
+    else:
+        backend.append_command_result(*values, reservation_id=reservation_id)

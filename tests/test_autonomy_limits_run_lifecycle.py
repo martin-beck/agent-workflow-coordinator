@@ -63,7 +63,17 @@ class AutonomyLimitsRunLifecycleTests(unittest.TestCase):
         # input local without replacing policy, command, or mutation routing.
         scan = patch.object(CORE, "project_scan", return_value=self.fixture.fake_scan())
         context = scan if backend == "git" else contextlib.nullcontext()
-        with context:
+        # This fixture imports a second handoffctl module instance; its lock
+        # guard must be validated by the same module as the control store.
+        from tools import rollback_control_store
+
+        guard = patch.object(
+            rollback_control_store, "CoordinatorLockGuard", CORE.CoordinatorLockGuard
+        )
+        lock_path = patch.object(
+            rollback_control_store, "coordinator_lock_path", CORE.coordinator_lock_path
+        )
+        with context, guard, lock_path:
             self.assertEqual(0, CORE.cmd_run(first))
         _, recorded, _ = CORE.locate("AR-0001")
         state = recorded["autonomy_limits"]

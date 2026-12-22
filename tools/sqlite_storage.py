@@ -630,6 +630,7 @@ class Backend(Protocol):
         returncode: int,
         classification: str,
         recorded_at: str,
+        reservation_id: str | None = None,
     ) -> None: ...
 
 
@@ -955,7 +956,7 @@ class SQLiteBackend:
     def mutate(
         self,
         task_id: str,
-        expected_revision: int,
+        expected_revision: int | None,
         kind: str,
         at: str,
         transition: Callable[[Meta, list[Task]], tuple[str, str]],
@@ -965,7 +966,8 @@ class SQLiteBackend:
     ) -> None:
         """Apply one transition and CAS the authoritative revision in one transaction."""
         with self.transaction(
-            validate_projection=kind not in {"execution-result", "retry-circuit-resolve"}
+            validate_projection=kind
+            not in {"execution-result", "retry-circuit-resolve", "retry-circuit-complete"}
         ) as connection:
             tasks = self._load(connection)
             selected = next((task for task in tasks if task[1]["id"] == task_id), None)
@@ -973,7 +975,9 @@ class SQLiteBackend:
                 raise RuntimeError(f"unknown task {task_id}")
             _, meta, body = selected
             current = int(meta["task_revision"])
-            if current != expected_revision:
+            if expected_revision is None and kind != "retry-circuit-complete":
+                raise RuntimeError("current revision requires identity-bound completion")
+            if expected_revision is not None and current != expected_revision:
                 raise RuntimeError(
                     f"stale revision: expected {expected_revision}, current {current}"
                 )
@@ -1278,15 +1282,29 @@ class SQLiteBackend:
         returncode: int,
         classification: str,
         recorded_at: str,
+        reservation_id: str | None = None,
     ) -> None:
         """Commit command evidence independently before reconciliation can fail."""
+        if reservation_id is not None and not re.fullmatch(r"[0-9a-f]{32}", reservation_id):
+            raise ValueError("command result reservation is invalid")
         with self.transaction(validate_projection=False) as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """INSERT INTO command_results
                    (task_id, owner, argv_sha256, returncode, classification, recorded_at)
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (task_id, owner, command_hash, returncode, classification, recorded_at),
             )
+            if reservation_id is not None:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS command_result_reservations (
+                       result_sequence INTEGER PRIMARY KEY REFERENCES command_results(sequence),
+                       reservation_id TEXT NOT NULL UNIQUE CHECK(length(reservation_id)=32)
+                       ) STRICT"""
+                )
+                connection.execute(
+                    "INSERT INTO command_result_reservations VALUES (?, ?)",
+                    (cursor.lastrowid, reservation_id),
+                )
 
     @staticmethod
     def _issue_series_state_digest(tasks: Sequence[Task]) -> str:
@@ -2015,6 +2033,19 @@ class SQLiteBackend:
     ) -> None:
         """Fence pending writers, export one snapshot, then atomically retire authority."""
         with self.transaction() as connection:
+            if (
+                connection.execute(
+                    'SELECT 1 FROM sqlite_schema WHERE type="table" '
+                    'AND name="command_result_reservations"'
+                ).fetchone()
+                and connection.execute(
+                    "SELECT 1 FROM command_result_reservations LIMIT 1"
+                ).fetchone()
+            ):
+                raise RuntimeError(
+                    "SQLITE_COMMAND_RESULTS_NOT_EXPORTED: migration to Git cannot preserve "
+                    "identity-bound command results; retain SQLite authority"
+                )
             project(self._load(connection))
             connection.execute("UPDATE metadata SET value='retired' WHERE key='state'")
             switch_selector()
@@ -2311,12 +2342,24 @@ def create_database(  # noqa: C901
                    VALUES (?, ?, ?)""",
                 (source_backend, source_checkpoint, imported_at),
             )
-            connection.executemany(
-                """INSERT INTO command_results
-                   (task_id, owner, argv_sha256, returncode, classification, recorded_at)
-                   VALUES (:task, :owner, :argv_sha256, :returncode, :classification, :at)""",
-                command_results,
-            )
+            for record in command_results:
+                cursor = connection.execute(
+                    """INSERT INTO command_results
+                       (task_id, owner, argv_sha256, returncode, classification, recorded_at)
+                       VALUES (:task, :owner, :argv_sha256, :returncode, :classification, :at)""",
+                    record,
+                )
+                if "reservation_id" in record:
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS command_result_reservations (
+                           result_sequence INTEGER PRIMARY KEY REFERENCES command_results(sequence),
+                           reservation_id TEXT NOT NULL UNIQUE CHECK(length(reservation_id)=32)
+                           ) STRICT"""
+                    )
+                    connection.execute(
+                        "INSERT INTO command_result_reservations VALUES (?, ?)",
+                        (cursor.lastrowid, record["reservation_id"]),
+                    )
             if session_records:
                 connection.execute(
                     """CREATE TABLE IF NOT EXISTS session_records(
@@ -2452,7 +2495,7 @@ class SQLiteAuthorityWriteAdapter:
     def mutate(
         self,
         task_id: str,
-        expected_revision: int,
+        expected_revision: int | None,
         kind: str,
         at: str,
         transition: Callable[[Meta, list[Task]], tuple[str, str]],
@@ -2484,10 +2527,11 @@ class SQLiteAuthorityWriteAdapter:
         returncode: int,
         classification: str,
         recorded_at: str,
+        reservation_id: str | None = None,
     ) -> None:
         """Persist fenced command evidence."""
         self._backend.append_command_result(
-            task_id, owner, command_hash, returncode, classification, recorded_at
+            task_id, owner, command_hash, returncode, classification, recorded_at, reservation_id
         )
 
     def retire(

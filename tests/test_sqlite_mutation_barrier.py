@@ -718,6 +718,49 @@ class SQLiteMutationBarrierProcessTests(unittest.TestCase):
         self.assertEqual("sqlite", backend.name)
         self.assertIsNotNone(backend.backend_binding)
 
+    def test_journal_uses_caller_owned_common_lock_and_respects_barrier(self) -> None:
+        self._release(self._create_held())
+        with (
+            patch.object(handoffctl, "DATABASE", self.authority),
+            patch.object(handoffctl, "CONTROL_DATABASE", self.control.control_store_path),
+            patch.object(handoffctl, "AUTHORITY_MARKER", self.root / "authority-marker.json"),
+            patch.object(handoffctl, "AUTHORITY_LIFECYCLE", self.root / "authority-lifecycle.json"),
+            patch.object(handoffctl, "AUTHORITY_LOCK", self.root / "authority.lock"),
+            patch.object(handoffctl, "CONTROL_BINDING", self.root / "control-binding.json"),
+            patch.object(handoffctl, "CONTROL_LOCK", self.control.control_lock_path),
+            patch.object(handoffctl, "project_binding", return_value=BINDING),
+            patch.object(handoffctl, "TASKS", self.tasks),
+            patch.object(handoffctl, "backend_selection", return_value={"backend": "sqlite"}),
+            patch.object(handoffctl, "sqlite_projection_precommit"),
+        ):
+            handoffctl.append_command_result("AR-0001", "worker", "a" * 64, 0, False, "b" * 32)
+        with sqlite3.connect(self.authority) as connection:
+            self.assertEqual(
+                [("b" * 32,)],
+                connection.execute(
+                    "SELECT reservation_id FROM command_result_reservations"
+                ).fetchall(),
+            )
+
+    def test_journal_cannot_bypass_held_barrier(self) -> None:
+        self._create_held()
+        with (
+            patch.object(handoffctl, "DATABASE", self.authority),
+            patch.object(handoffctl, "CONTROL_DATABASE", self.control.control_store_path),
+            patch.object(handoffctl, "AUTHORITY_MARKER", self.root / "authority-marker.json"),
+            patch.object(handoffctl, "AUTHORITY_LIFECYCLE", self.root / "authority-lifecycle.json"),
+            patch.object(handoffctl, "AUTHORITY_LOCK", self.root / "authority.lock"),
+            patch.object(handoffctl, "CONTROL_BINDING", self.root / "control-binding.json"),
+            patch.object(handoffctl, "CONTROL_LOCK", self.control.control_lock_path),
+            patch.object(handoffctl, "project_binding", return_value=BINDING),
+            patch.object(handoffctl, "TASKS", self.tasks),
+            patch.object(handoffctl, "backend_selection", return_value={"backend": "sqlite"}),
+            self.assertRaisesRegex(
+                RuntimeError, "authority mutation rejected while barrier is held"
+            ),
+        ):
+            handoffctl.append_command_result("AR-0001", "worker", "a" * 64, 0, False, "b" * 32)
+
     def test_handoffctl_factory_binds_the_admitted_session_identity(self) -> None:
         self._release(self._create_held())
         with (

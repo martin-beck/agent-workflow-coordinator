@@ -489,9 +489,10 @@ class GitBackend:
         returncode: int,
         classification: str,
         recorded_at: str,
+        reservation_id: str | None = None,
     ) -> None:
         append_file_command_result(
-            task_id, owner, command_hash, returncode, classification, recorded_at
+            task_id, owner, command_hash, returncode, classification, recorded_at, reservation_id
         )
 
 
@@ -2390,6 +2391,7 @@ def apply_claim(args: argparse.Namespace, meta: Meta, tasks: list[Task]) -> str:
         raise RuntimeError("lease must be positive")
     if meta.get("status") != "open":
         raise RuntimeError(f"{args.task} is not open")
+    retry_circuit.require_no_live_reservation(meta, now())
     require_role_admission(str(args.owner))
     pending = [item for item in meta.get("depends_on", []) if not dependency_satisfied(item, tasks)]
     if pending:
@@ -2496,6 +2498,7 @@ def apply_pause(args: argparse.Namespace, meta: Meta) -> str:
         raise RuntimeError(f"{args.task} is owned by {meta.get('owner') or 'nobody'}")
     require_role_admission(str(args.owner))
     require_no_execution_reservation(meta)
+    retry_circuit.require_no_live_reservation(meta, now())
     if args.expected_revision != meta["task_revision"]:
         raise RuntimeError(
             f"stale revision: expected {args.expected_revision}, current {meta['task_revision']}"
@@ -2904,8 +2907,9 @@ def require_owned_change_admission(
     if meta.get("owner") != args.owner:
         raise RuntimeError(f"{args.task} is owned by {meta.get('owner') or 'nobody'}")
     require_update_role_admission(kind, str(args.owner))
-    if kind in {"release", "pause"}:
+    if kind == "release":
         require_no_execution_reservation(meta)
+        retry_circuit.require_no_live_reservation(meta, now())
     if kind in {"heartbeat", "update"} and meta.get("execution_reservation") is not None:
         raise RuntimeError("EXECUTION_IN_PROGRESS: use the bound command completion path")
     require_release_admission(kind, getattr(args, "status", None), meta, tasks, policy)
@@ -3120,6 +3124,7 @@ def lifecycle_transition_handler(
         "retry-circuit": lambda: retry_circuit.apply(args, meta, now()),
         "retry-circuit-reserve": lambda: retry_circuit.apply_reserve(args, meta, now()),
         "retry-circuit-resolve": lambda: retry_circuit.apply_resolve(args, meta, now()),
+        "retry-circuit-complete": lambda: apply_retry_circuit_completion(args, meta),
         "checkpoint": lambda: apply_checkpoint(args, meta),
         "rollback": lambda: apply_rollback(args, meta),
         "accept": lambda: apply_accept(args, meta, policy),
@@ -3137,6 +3142,16 @@ def lifecycle_transition_handler(
     if kind.startswith("autonomy-limits"):
         return lambda: al.transition(require_active_binding_owner, args, meta, now())
     return handlers.get(kind)
+
+
+def apply_retry_circuit_completion(args: argparse.Namespace, meta: Meta) -> str:
+    at = now()
+    result = retry_circuit.completion(args, meta, at)
+    if result == "already recorded":
+        raise IdempotentMutationError("retry circuit completion already recorded")
+    if hasattr(args, "autonomy_limits_policy"):
+        al.apply_record(args, meta, args.autonomy_limits_policy, at)
+    return str(args.note)
 
 
 def apply_transition(
@@ -3242,7 +3257,7 @@ def git_session_record(
     """Prepare a Git-backed session record and its rollback path."""
     trigger = str(getattr(args, "_session_trigger", kind))
     if not (
-        (kind == "update" and trigger in {"update", "run"})
+        (kind in {"update", "retry-circuit-complete"} and trigger in {"update", "run"})
         or (kind == "pause" and trigger == "pause")
     ):
         return None
@@ -3352,6 +3367,7 @@ def commit_persisted_mutation(
 
 def mutate(args: argparse.Namespace, kind: str, policy: EvidencePolicy | None = None) -> str | None:
     if kind not in {
+        "claim",
         "release",
         "pause",
         "recover-expired",
@@ -3456,6 +3472,12 @@ def _transition_note(body: str, note: str, at: str) -> str:
     )
 
 
+def sqlite_expected_revision(kind: str, requested: object, current: int) -> int | None:
+    if kind == "retry-circuit-complete":
+        return None
+    return current if requested is None else int(str(requested))
+
+
 def mutate_sqlite(
     args: argparse.Namespace, kind: str, policy: EvidencePolicy | None = None
 ) -> str | None:
@@ -3468,7 +3490,7 @@ def mutate_sqlite(
         raise RuntimeError(f"unknown task {args.task}")
     current = int(selected[1]["task_revision"])
     requested = getattr(args, "expected_revision", None)
-    expected = current if requested is None else int(requested)
+    expected = sqlite_expected_revision(kind, requested, current)
     at = now()
 
     def transition(meta: Meta, tasks: list[Task]) -> tuple[str, str]:
@@ -3502,7 +3524,7 @@ def mutate_sqlite(
 
     trigger = str(getattr(args, "_session_trigger", kind))
     session_factory = None
-    if (kind == "update" and trigger in {"update", "run"}) or (
+    if (kind in {"update", "retry-circuit-complete"} and trigger in {"update", "run"}) or (
         kind == "pause" and trigger == "pause"
     ):
 
@@ -3530,8 +3552,11 @@ def mutate_sqlite(
     try:
         export_sqlite_projections(selected_policy)
     except Exception as error:
+        revision = next(
+            item[1]["task_revision"] for item in backend.load_tasks() if item[1]["id"] == args.task
+        )
         raise StorageCommittedError(
-            f"SQLITE_COMMITTED_EXPORT_FAILED: task={args.task}; revision={expected + 1}; {error}"
+            f"SQLITE_COMMITTED_EXPORT_FAILED: task={args.task}; revision={revision}; {error}"
         ) from error
     return None
 
@@ -4248,9 +4273,17 @@ def append_file_command_result(
     returncode: int,
     classification: str,
     recorded_at: str,
+    reservation_id: str | None = None,
 ) -> None:
     command_results.append_file(
-        RUNTIME, task_id, owner, command_hash, returncode, classification, recorded_at
+        RUNTIME,
+        task_id,
+        owner,
+        command_hash,
+        returncode,
+        classification,
+        recorded_at,
+        reservation_id,
     )
 
 
@@ -4265,15 +4298,24 @@ def append_command_result(
     command_hash: str,
     returncode: int,
     timed_out: bool,
+    reservation_id: str | None = None,
 ) -> None:
-    selected_backend = (
-        mutating_sqlite_backend()
-        if backend_selection()["backend"] == "sqlite"
-        else storage_backend()
-    )
-    command_results.append_backend(
-        selected_backend, now, task_id, owner, command_hash, returncode, timed_out
-    )
+    with locked(phase="command_result_journal") as common_guard:
+        selected_backend = (
+            mutating_sqlite_backend(common_guard)
+            if backend_selection()["backend"] == "sqlite"
+            else storage_backend()
+        )
+        command_results.append_backend(
+            selected_backend,
+            now,
+            task_id,
+            owner,
+            command_hash,
+            returncode,
+            timed_out,
+            reservation_id,
+        )
 
 
 class _RunRuntime:

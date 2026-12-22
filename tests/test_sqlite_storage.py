@@ -97,6 +97,17 @@ def _commit_then_crash_before_projection(database: str, tasks_root: str) -> None
         CORE.mutate(arguments, "claim")
 
 
+def _migration_journal_process(started: Any, completed: Any, errors: Any) -> None:
+    """Append through the real CLI journal in a separate process."""
+    try:
+        started.set()
+        CORE.append_command_result("AR-0001", "worker", "a" * 64, 0, False, "b" * 32)
+    except BaseException as error:
+        errors.put((type(error).__name__, str(error)))
+    finally:
+        completed.set()
+
+
 def task(
     task_id: str, *, status: str = "open", revision: int = 1, **changes: object
 ) -> tuple[Path, dict[str, Any], str]:
@@ -2171,6 +2182,210 @@ class SQLiteStorageTest(unittest.TestCase):
         )
         connection.close()
 
+    def test_identity_bound_completion_uses_current_transaction_revision(self) -> None:
+        from tools import retry_circuit
+
+        identity = retry_circuit.normalized_identity("a" * 64, None, [])
+        active = task(
+            "AR-0001",
+            status="in_progress",
+            owner="worker",
+            claim_expires="2099-01-01T00:00:00+00:00",
+        )
+        for reservation in ("1" * 32, "2" * 32):
+            retry_circuit.reserve(
+                active[1],
+                identity,
+                3,
+                reservation,
+                "2026-09-08T00:00:00+00:00",
+                "2098-01-01T00:00:00+00:00",
+            )
+            active[1]["task_revision"] += 1
+        backend = self.create([active])
+        for reservation, code in (("1" * 32, 0), ("2" * 32, 1)):
+            args = argparse.Namespace(
+                retry_circuit_reservation=reservation,
+                retry_circuit_identity=identity,
+                owner="worker",
+                autonomy_returncode=code,
+                retry_circuit_classification="EXIT",
+                retry_circuit_failure="EXIT" if code else None,
+            )
+
+            def finish(
+                meta: dict[str, Any], _tasks: list[Any], result: argparse.Namespace = args
+            ) -> tuple[str, str]:
+                return retry_circuit.completion(
+                    result, meta, "2026-09-08T00:01:00+00:00"
+                ), "# Test\n"
+
+            backend.mutate(
+                "AR-0001", None, "retry-circuit-complete", "2026-09-08T00:01:00+00:00", finish
+            )
+        result = backend.load_tasks()[0][1]
+        self.assertEqual(5, result["task_revision"])
+        self.assertEqual(2, len(result["retry_circuit"]["completions"]))
+        self.assertEqual([], result["retry_circuit"]["reservations"])
+
+        class AlreadyRecordedError(Exception):
+            pass
+
+        def replay(meta: dict[str, Any], _tasks: list[Any]) -> tuple[str, str]:
+            if (
+                retry_circuit.completion(args, meta, "2026-09-08T00:01:00+00:00")
+                == "already recorded"
+            ):
+                raise AlreadyRecordedError
+            raise AssertionError("completion replay was not recognized")
+
+        with self.assertRaises(AlreadyRecordedError):
+            backend.mutate(
+                "AR-0001", None, "retry-circuit-complete", "2026-09-08T00:01:00+00:00", replay
+            )
+        self.assertEqual(5, backend.load_tasks()[0][1]["task_revision"])
+        with self.assertRaisesRegex(RuntimeError, "identity-bound completion"):
+            backend.mutate("AR-0001", None, "update", "2026-09-08T00:01:00+00:00", finish)
+
+    def test_sqlite_overlapping_runs_record_both_results_once(self) -> None:
+        import concurrent.futures
+        import threading
+
+        self.configure_core(backend="sqlite")
+        backend = self.create(
+            [
+                task(
+                    "AR-0001",
+                    status="in_progress",
+                    owner="worker",
+                    claim_expires="2099-01-01T00:00:00+00:00",
+                )
+            ]
+        )
+        barrier = threading.Barrier(2)
+
+        def child(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            barrier.wait(timeout=10)
+            return subprocess.CompletedProcess(command, 0 if command == ["one"] else 1)
+
+        def execute(command: str) -> int:
+            return int(
+                CORE.cmd_run(argparse.Namespace(task="AR-0001", owner="worker", command=[command]))
+            )
+
+        with (
+            patch.object(CORE.subprocess, "run", side_effect=child),
+            patch.object(CORE.al, "policy", return_value=None),
+            patch.object(CORE, "export_sqlite_projections"),
+            patch.object(CORE, "reconcile", return_value=True),
+            concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            results = list(pool.map(execute, ("one", "two")))
+        self.assertEqual([0, 1], results)
+        meta = backend.load_tasks()[0][1]
+        self.assertEqual(2, len(meta["retry_circuit"]["completions"]))
+        self.assertEqual([], meta["retry_circuit"]["reservations"])
+        with sqlite3.connect(self.database) as connection:
+            values = connection.execute(
+                "SELECT returncode FROM command_results ORDER BY returncode"
+            ).fetchall()
+            ids = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT reservation_id FROM command_result_reservations"
+                )
+            }
+        self.assertEqual([(0,), (1,)], values)
+        self.assertEqual({item["id"] for item in meta["retry_circuit"]["completions"]}, ids)
+
+    def test_command_result_reservation_is_transactional_and_unique(self) -> None:
+        from tools import upgrade_authority
+
+        backend = self.create()
+        result = ("AR-0001", "worker", "a" * 64, 0, "EXIT", "2026-09-08T00:01:00+00:00")
+        backend.append_command_result(*result, reservation_id="a" * 32)
+        with self.assertRaises(RuntimeError):
+            backend.append_command_result(*result, reservation_id="a" * 32)
+        with self.assertRaises(ValueError):
+            backend.append_command_result(*result, reservation_id="invalid")
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(
+                1, connection.execute("SELECT count(*) FROM command_results").fetchone()[0]
+            )
+            snapshot = upgrade_authority._authority_rows(connection)
+        self.assertEqual([[1, "a" * 32]], snapshot["command_result_reservations"])
+
+    def test_import_command_result_reservations_preserves_sequence(self) -> None:
+        records = [
+            {
+                "task": "AR-0001",
+                "owner": "worker",
+                "argv_sha256": "a" * 64,
+                "returncode": index,
+                "classification": "EXIT",
+                "at": "2026-09-08",
+                "reservation_id": digit * 32,
+            }
+            for index, digit in enumerate(("a", "b"))
+        ]
+        create_database(
+            self.database,
+            BINDING,
+            [task("AR-0001")],
+            imported_at="2026-09-08",
+            source_backend="git",
+            source_checkpoint="checkpoint",
+            command_results=records,
+        )
+        with sqlite3.connect(self.database) as connection:
+            rows = connection.execute(
+                "SELECT r.returncode, s.reservation_id FROM command_results r "
+                "JOIN command_result_reservations s ON s.result_sequence=r.sequence "
+                "ORDER BY r.sequence"
+            ).fetchall()
+        self.assertEqual([(0, "a" * 32), (1, "b" * 32)], rows)
+
+    def test_sqlite_completion_failure_retains_the_exact_reservation(self) -> None:
+        from tools import retry_circuit
+
+        identity = retry_circuit.normalized_identity("a" * 64, None, [])
+        active = task(
+            "AR-0001",
+            status="in_progress",
+            owner="worker",
+            claim_expires="2099-01-01T00:00:00+00:00",
+        )
+        retry_circuit.reserve(
+            active[1],
+            identity,
+            3,
+            "1" * 32,
+            "2026-09-08T00:00:00+00:00",
+            "2098-01-01T00:00:00+00:00",
+        )
+        active[1]["task_revision"] += 1
+        backend = self.create([active])
+        args = argparse.Namespace(
+            retry_circuit_reservation="1" * 32,
+            retry_circuit_identity=identity,
+            owner="worker",
+            autonomy_returncode=0,
+            retry_circuit_classification="EXIT",
+            retry_circuit_failure=None,
+        )
+
+        def finish(meta: dict[str, Any], _tasks: list[Any]) -> tuple[str, str]:
+            retry_circuit.completion(args, meta, "2026-09-08T00:01:00+00:00")
+            raise RuntimeError("simulated precommit crash")
+
+        with self.assertRaisesRegex(RuntimeError, "simulated precommit crash"):
+            backend.mutate(
+                "AR-0001", None, "retry-circuit-complete", "2026-09-08T00:01:00+00:00", finish
+            )
+        unchanged = backend.load_tasks()[0][1]
+        self.assertEqual("1" * 32, unchanged["retry_circuit"]["reservations"][0]["id"])
+        self.assertNotIn("completions", unchanged["retry_circuit"])
+
     def test_additive_issue_series_schema_stays_inside_legacy_transaction(self) -> None:
         backend = self.create()
         connection = sqlite3.connect(self.database, isolation_level=None)
@@ -2305,6 +2520,225 @@ class SQLiteStorageTest(unittest.TestCase):
         self.assertEqual("Migration title test", CORE.git_tasks()[0][1]["short_title"])
         with self.assertRaisesRegex(RuntimeError, "already uses"):
             CORE.cmd_migrate(argparse.Namespace(to="git"))
+
+    def test_command_journal_waits_for_git_to_sqlite_selector_switch(self) -> None:
+        import threading
+
+        self.configure_core()
+        self.write_git_tasks([task("AR-0001")])
+        reached_snapshot = threading.Event()
+        release_snapshot = threading.Event()
+        journal_started = threading.Event()
+        outcomes: list[BaseException] = []
+        original = CORE.legacy_command_results
+
+        def snapshot() -> list[dict[str, Any]]:
+            records = cast(list[dict[str, Any]], original())
+            reached_snapshot.set()
+            if not release_snapshot.wait(15):
+                raise RuntimeError("test timed out waiting for migration release")
+            return records
+
+        def migrate() -> None:
+            try:
+                CORE.cmd_migrate(argparse.Namespace(to="sqlite"))
+            except BaseException as error:
+                outcomes.append(error)
+
+        def journal() -> None:
+            journal_started.set()
+            try:
+                CORE.append_command_result("AR-0001", "worker", "a" * 64, 0, False, "b" * 32)
+            except BaseException as error:
+                outcomes.append(error)
+
+        def fixture_sqlite_backend(guard: Any) -> SQLiteBackend:
+            guard.assert_owned()
+            return SQLiteBackend(self.database, BINDING, self.tasks)
+
+        completed = subprocess.CompletedProcess([], 0, "b" * 40 + "\n", "")
+        with (
+            patch.object(CORE, "sync_replica_before_write"),
+            patch.object(CORE, "run", return_value=completed),
+            patch.object(CORE, "legacy_command_results", side_effect=snapshot),
+            patch.object(CORE, "mutating_sqlite_backend", side_effect=fixture_sqlite_backend),
+            patch("builtins.print"),
+        ):
+            migration = threading.Thread(target=migrate)
+            writer = threading.Thread(target=journal)
+            migration.start()
+            try:
+                self.assertTrue(reached_snapshot.wait(15))
+                writer.start()
+                self.assertTrue(journal_started.wait(15))
+                writer.join(timeout=0.2)
+                self.assertTrue(writer.is_alive(), "journal must wait for migration")
+            finally:
+                release_snapshot.set()
+                migration.join(timeout=20)
+                if writer.ident is not None:
+                    writer.join(timeout=20)
+        self.assertFalse(migration.is_alive())
+        self.assertFalse(writer.is_alive())
+        self.assertEqual([], outcomes)
+        self.assertEqual("sqlite", CORE.backend_selection()["backend"])
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(
+                [("b" * 32,)],
+                connection.execute(
+                    "SELECT reservation_id FROM command_result_reservations"
+                ).fetchall(),
+            )
+        self.assertEqual([], CORE.legacy_command_results())
+
+    def test_journal_process_waits_for_git_to_sqlite_migration(self) -> None:
+        self.configure_core()
+        self.write_git_tasks([task("AR-0001")])
+        context = multiprocessing.get_context("fork")
+        started = context.Event()
+        completed = context.Event()
+        errors = context.Queue()
+        original = CORE.legacy_command_results
+        worker = context.Process(
+            target=_migration_journal_process, args=(started, completed, errors)
+        )
+
+        def snapshot() -> list[dict[str, Any]]:
+            records = cast(list[dict[str, Any]], original())
+            worker.start()
+            self.assertTrue(started.wait(10))
+            self.assertFalse(completed.wait(0.3))
+            return records
+
+        def fixture_sqlite_backend(guard: Any) -> SQLiteBackend:
+            guard.assert_owned()
+            return SQLiteBackend(self.database, BINDING, self.tasks)
+
+        completed_git = subprocess.CompletedProcess([], 0, "b" * 40 + "\n", "")
+        with (
+            patch.object(CORE, "sync_replica_before_write"),
+            patch.object(CORE, "run", return_value=completed_git),
+            patch.object(CORE, "legacy_command_results", side_effect=snapshot),
+            patch.object(CORE, "mutating_sqlite_backend", side_effect=fixture_sqlite_backend),
+            patch("builtins.print"),
+        ):
+            CORE.cmd_migrate(argparse.Namespace(to="sqlite"))
+            self.assertTrue(completed.wait(20))
+            worker.join(20)
+        self.assertEqual(0, worker.exitcode)
+        self.assertTrue(errors.empty())
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(
+                [("b" * 32,)],
+                connection.execute(
+                    "SELECT reservation_id FROM command_result_reservations"
+                ).fetchall(),
+            )
+
+    def test_journal_process_waits_for_sqlite_to_git_migration(self) -> None:
+        self.configure_core()
+        self.write_git_tasks([task("AR-0001")])
+        completed_git = subprocess.CompletedProcess([], 0, "b" * 40 + "\n", "")
+        with (
+            patch.object(CORE, "sync_replica_before_write"),
+            patch.object(CORE, "run", return_value=completed_git),
+            patch("builtins.print"),
+        ):
+            CORE.cmd_migrate(argparse.Namespace(to="sqlite"))
+        context = multiprocessing.get_context("fork")
+        started = context.Event()
+        completed = context.Event()
+        errors = context.Queue()
+        worker = context.Process(
+            target=_migration_journal_process, args=(started, completed, errors)
+        )
+        original_atomic = CORE.atomic
+
+        def switch(path: Path, text: str) -> None:
+            if path == CORE.BACKEND_CONFIG:
+                worker.start()
+                self.assertTrue(started.wait(10))
+                self.assertFalse(completed.wait(0.3))
+            original_atomic(path, text)
+
+        sqlite_backend = SQLiteBackend(self.database, BINDING, self.tasks)
+        sqlite_backend.mutation_scope = lambda: CORE.locked()
+        with (
+            patch.object(CORE, "atomic", side_effect=switch),
+            patch.object(CORE, "mutating_sqlite_backend", return_value=sqlite_backend),
+            patch("builtins.print"),
+        ):
+            CORE.cmd_migrate(argparse.Namespace(to="git"))
+            self.assertTrue(completed.wait(20))
+            worker.join(20)
+        self.assertEqual(0, worker.exitcode)
+        self.assertTrue(errors.empty())
+        self.assertEqual("b" * 32, CORE.legacy_command_results()[0]["reservation_id"])
+
+    def test_command_journal_follows_sqlite_to_git_selector_switch(self) -> None:
+        import threading
+
+        self.configure_core()
+        self.write_git_tasks([task("AR-0001")])
+        completed = subprocess.CompletedProcess([], 0, "b" * 40 + "\n", "")
+        with (
+            patch.object(CORE, "sync_replica_before_write"),
+            patch.object(CORE, "run", return_value=completed),
+            patch("builtins.print"),
+        ):
+            CORE.cmd_migrate(argparse.Namespace(to="sqlite"))
+        reached_switch = threading.Event()
+        release_switch = threading.Event()
+        journal_started = threading.Event()
+        outcomes: list[BaseException] = []
+        original_atomic = CORE.atomic
+
+        def delayed_atomic(path: Path, text: str) -> None:
+            if path == CORE.BACKEND_CONFIG:
+                reached_switch.set()
+                if not release_switch.wait(15):
+                    raise RuntimeError("test timed out waiting for selector release")
+            original_atomic(path, text)
+
+        def migrate() -> None:
+            try:
+                CORE.cmd_migrate(argparse.Namespace(to="git"))
+            except BaseException as error:
+                outcomes.append(error)
+
+        def journal() -> None:
+            journal_started.set()
+            try:
+                CORE.append_command_result("AR-0001", "worker", "a" * 64, 0, False, "b" * 32)
+            except BaseException as error:
+                outcomes.append(error)
+
+        sqlite_backend = SQLiteBackend(self.database, BINDING, self.tasks)
+        sqlite_backend.mutation_scope = lambda: CORE.locked()
+        with (
+            patch.object(CORE, "atomic", side_effect=delayed_atomic),
+            patch.object(CORE, "mutating_sqlite_backend", return_value=sqlite_backend),
+            patch("builtins.print"),
+        ):
+            migration = threading.Thread(target=migrate)
+            writer = threading.Thread(target=journal)
+            migration.start()
+            try:
+                self.assertTrue(reached_switch.wait(15))
+                writer.start()
+                self.assertTrue(journal_started.wait(15))
+                writer.join(timeout=0.2)
+                self.assertTrue(writer.is_alive(), "journal must wait for migration")
+            finally:
+                release_switch.set()
+                migration.join(timeout=20)
+                if writer.ident is not None:
+                    writer.join(timeout=20)
+        self.assertFalse(migration.is_alive())
+        self.assertFalse(writer.is_alive())
+        self.assertEqual([], outcomes)
+        self.assertEqual("git", CORE.backend_selection()["backend"])
+        self.assertEqual("b" * 32, CORE.legacy_command_results()[0]["reservation_id"])
 
     def test_additive_policy_migrates_and_policy_removal_or_race_is_atomic(self) -> None:
         self.configure_core()
@@ -3450,6 +3884,15 @@ class SQLiteStorageTest(unittest.TestCase):
         self.assertEqual(["AR-0001"], projected)
         with self.assertRaisesRegex(RuntimeError, "BACKEND_INACTIVE"):
             backend.load_tasks()
+
+    def test_retire_rejects_unexportable_identity_bound_command_results(self) -> None:
+        backend = self.create()
+        backend.append_command_result(
+            "AR-0001", "worker", "a" * 64, 0, "EXIT", "2026-09-08", "b" * 32
+        )
+        with self.assertRaisesRegex(RuntimeError, "SQLITE_COMMAND_RESULTS_NOT_EXPORTED"):
+            backend.retire(lambda _tasks: self.fail("must not project"), self.fail)
+        self.assertEqual("open", backend.load_tasks()[0][1]["status"])
 
     def test_retire_selector_failure_rolls_back_database_state(self) -> None:
         backend = self.create()
