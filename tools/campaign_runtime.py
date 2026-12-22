@@ -18,8 +18,13 @@ def dispatch(args: Any, coordinator: Any) -> int:
 
     def render() -> str:
         policy = coordinator.evidence_policy(coordinator.ROOT)
-        tasks = coordinator.all_tasks()
-        sessions = coordinator.storage_backend().load_session_records()
+        backend = coordinator.storage_backend()
+        sqlite = isinstance(backend, coordinator.SQLiteBackend)
+        if sqlite:
+            tasks, sessions = resume_card_runtime.sqlite_snapshot(coordinator, backend)
+        else:
+            tasks = coordinator.all_tasks()
+            sessions = backend.load_session_records()
         errors = campaign.projection_errors(
             tasks,
             sessions,
@@ -30,6 +35,7 @@ def dispatch(args: Any, coordinator: Any) -> int:
             hierarchy_errors=coordinator.hierarchy_errors,
             supersession_errors=coordinator.supersession_errors,
             policy=policy,
+            check_task_size=not sqlite,
         )
         if errors:
             raise RuntimeError("campaign snapshot validation failed:\n" + "\n".join(errors))

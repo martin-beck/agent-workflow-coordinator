@@ -7,14 +7,20 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import sqlite3
 import unittest
+from contextlib import closing, redirect_stdout
+from functools import partial
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import jsonschema
+import test_sqlite_storage as sqlite_tests
 
 from tools import campaign, campaign_runtime, handoffctl, issue_series_service, resume_card_runtime
 from tools.session_records import build_session_record, validate_session_record
+from tools.sqlite_storage import SQLiteBackend
 
 OBSERVED_AT = campaign.parse_observed_at("2026-10-13T00:00:00Z")
 
@@ -50,7 +56,113 @@ def session(task_id: str, revision: int, status: str = "in_progress") -> dict[st
     )
 
 
+class SQLitePrivacyViewTests(unittest.TestCase):
+    def sqlite_fixture(self) -> tuple[sqlite_tests.SQLiteStorageTest, SQLiteBackend]:
+        fixture = sqlite_tests.SQLiteStorageTest(
+            methodName="test_sqlite_read_views_bound_history_and_check_full_authority"
+        )
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        fixture.configure_core(backend="sqlite")
+        path, meta, body = sqlite_tests.task("AR-0001")
+        return fixture, fixture.create([(path, meta, body)])
+
+    def test_sqlite_read_views_reject_decoded_windows_paths_in_metadata(self) -> None:
+        fixture = sqlite_tests.SQLiteStorageTest(
+            methodName="test_sqlite_read_views_bound_history_and_check_full_authority"
+        )
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        fixture.configure_core(backend="sqlite")
+        path, meta, body = sqlite_tests.task("AR-0001")
+        fixture.create([(path, meta, body)])
+        args = argparse.Namespace(task="AR-0001", json=True, observed_at=None)
+        with patch.object(
+            sqlite_tests.CORE, "config", return_value={"projects_root": str(fixture.root)}
+        ):
+            for field in ("title", "summary", "next_action"):
+                with self.subTest(field=field):
+                    unsafe = {**meta, field: "C:" + "\\Users\\example\\private"}
+                    with closing(sqlite3.connect(fixture.database)) as connection:
+                        connection.execute(
+                            "UPDATE tasks SET meta_json=? WHERE id=?",
+                            (json.dumps(unsafe), "AR-0001"),
+                        )
+                        connection.commit()
+                    for dispatch in (resume_card_runtime.dispatch, campaign_runtime.dispatch):
+                        output = io.StringIO()
+                        with (
+                            redirect_stdout(output),
+                            self.assertRaisesRegex(RuntimeError, "absolute Windows user path"),
+                        ):
+                            dispatch(args, sqlite_tests.CORE)
+                        self.assertEqual("", output.getvalue())
+
+    def test_sqlite_views_reject_private_text_in_omitted_history(self) -> None:
+        fixture, backend = self.sqlite_fixture()
+        at = "2026-09-08T00:00:00Z"
+        for revision in range(1, 251):
+            note = (
+                ("/" + "home/person/private")
+                if revision == 1
+                else f"event {revision} " + "x" * 1000
+            )
+            backend.mutate(
+                "AR-0001",
+                revision,
+                "update",
+                at,
+                partial(history_transition, note=note, at=at),
+            )
+        tasks, events, *_ = backend.load_projection_snapshot()
+        projected = sqlite_tests.CORE.private_history.sqlite_task_projection(
+            tasks[0][1], tasks[0][2], events["AR-0001"]
+        )
+        self.assertNotIn("/" + "home/person/private", projected)
+        args = argparse.Namespace(task="AR-0001", json=True, observed_at=None)
+        with patch.object(
+            sqlite_tests.CORE, "config", return_value={"projects_root": str(fixture.root)}
+        ):
+            for dispatch in (resume_card_runtime.dispatch, campaign_runtime.dispatch):
+                output = io.StringIO()
+                with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "private|home"):
+                    dispatch(args, sqlite_tests.CORE)
+                self.assertEqual("", output.getvalue())
+
+
+def history_transition(_meta: object, tasks: list[Any], *, note: str, at: str) -> tuple[str, str]:
+    return note, sqlite_tests.CORE._transition_note(tasks[0][2], note, at)
+
+
 class CampaignTests(unittest.TestCase):
+    def test_views_scan_nested_decoded_metadata_and_preserve_git_size_limits(self) -> None:
+        from tools import resume_card
+
+        path, meta, body = task("AR-0001")
+        nested = {**meta, "nested": [{"value": "C:" + "\\Users\\example\\private"}]}
+        for value in (nested, {**meta, "summary": "x" * 200001}):
+            with self.subTest(nested=value is nested):
+                errors = campaign.projection_errors(
+                    [(path, value, body)],
+                    [],
+                    basic_task_errors=lambda *_: [],
+                    validate_session_record=validate_session_record,
+                    private_text_errors=handoffctl.private_text_errors,
+                    graph_errors=lambda *_: [],
+                    hierarchy_errors=lambda *_: [],
+                    supersession_errors=lambda *_: [],
+                    policy=None,
+                )
+                errors += resume_card.projection_errors(
+                    path, value, body, handoffctl.private_text_errors
+                )
+                self.assertTrue(
+                    any(
+                        "Windows" in error if value is nested else "exceeds" in error
+                        for error in errors
+                    )
+                )
+
     def test_projection_links_tasks_workers_dependencies_attempts_and_outcomes(self) -> None:
         predecessor = task("AR-0001", status="done", task_revision=4, owner="", claim_expires="")
         active = task("AR-0002", depends_on=["AR-0001"])
@@ -296,6 +408,7 @@ class CampaignTests(unittest.TestCase):
                 return loaded
 
         class Coordinator:
+            SQLiteBackend = type("UnusedSQLiteBackend", (), {})
             ROOT = Path("/state")
             LOCK_TIMEOUT_SECONDS = 1.0
             LOCK_POLL_SECONDS = 0.01
