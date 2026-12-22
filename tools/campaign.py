@@ -13,9 +13,10 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
-    from . import execution_envelope, retry_circuit
+    from . import execution_envelope, private_history, retry_circuit
 else:  # pragma: no cover - direct handoffctl execution
     import execution_envelope  # type: ignore[import-not-found,no-redef]
+    import private_history  # type: ignore[import-not-found,no-redef]
     import retry_circuit  # type: ignore[import-not-found,no-redef]
 
 type Meta = dict[str, Any]
@@ -129,7 +130,7 @@ def _task_projection_errors(
         text = _canonical(task) + "\n" + body
         if check_size and len(text.encode("utf-8")) > MAX_PROJECTED_BYTES:
             errors.append(f"{task_id}: projected authority exceeds 200 KiB")
-        errors.extend(private_text_errors(path, text))
+        errors.extend(private_text_errors(path, private_history.privacy_metadata_text(task) + body))
         revision = task.get("task_revision")
         if isinstance(revision, int) and not isinstance(revision, bool):
             if task_id in revisions:
@@ -171,7 +172,11 @@ def _session_projection_errors(
         text = _canonical(session)
         if len(text.encode("utf-8")) > MAX_PROJECTED_BYTES:
             errors.append(f"session observation {task_id}@{revision} exceeds 200 KiB")
-        errors.extend(private_text_errors(Path(f"sessions/{task_id}.jsonl"), text))
+        errors.extend(
+            private_text_errors(
+                Path(f"sessions/{task_id}.jsonl"), private_history.privacy_metadata_text(session)
+            )
+        )
     return errors
 
 

@@ -16,6 +16,7 @@ if __package__:
         assumption_revalidation,
         change_drift,
         execution_envelope,
+        private_history,
         retry_circuit,
         task_spec,
     )
@@ -23,6 +24,7 @@ else:  # pragma: no cover - direct handoffctl execution
     import assumption_revalidation  # type: ignore[import-not-found,no-redef]
     import change_drift  # type: ignore[import-not-found,no-redef]
     import execution_envelope  # type: ignore[import-not-found,no-redef]
+    import private_history  # type: ignore[import-not-found,no-redef]
     import retry_circuit  # type: ignore[import-not-found,no-redef]
     import task_spec  # type: ignore[import-not-found,no-redef]
 
@@ -78,7 +80,7 @@ def projection_errors(
     authority_text = json.dumps(task, sort_keys=True, separators=(",", ":")) + "\n" + body
     if check_size and len(authority_text.encode("utf-8")) > 200000:
         errors.append(f"{path.name}: projected authority exceeds 200 KiB")
-    errors.extend(private_text_errors(path, authority_text))
+    errors.extend(private_text_errors(path, private_history.privacy_metadata_text(task) + body))
     try:
         updated_at = dt.datetime.fromisoformat(
             str(task.get("updated_at", "")).replace("Z", "+00:00")

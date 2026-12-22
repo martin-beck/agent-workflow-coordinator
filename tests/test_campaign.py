@@ -7,11 +7,14 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import sqlite3
 import unittest
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 import jsonschema
+import test_sqlite_storage as sqlite_tests
 
 from tools import campaign, campaign_runtime, handoffctl, issue_series_service, resume_card_runtime
 from tools.session_records import build_session_record, validate_session_record
@@ -48,6 +51,39 @@ def session(task_id: str, revision: int, status: str = "in_progress") -> dict[st
         "update",
         "2026-10-13T00:00:00+00:00",
     )
+
+
+class SQLitePrivacyViewTests(unittest.TestCase):
+    def test_sqlite_read_views_reject_decoded_windows_paths_in_metadata(self) -> None:
+        fixture = sqlite_tests.SQLiteStorageTest(
+            methodName="test_sqlite_read_views_bound_history_and_check_full_authority"
+        )
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        fixture.configure_core(backend="sqlite")
+        path, meta, body = sqlite_tests.task("AR-0001")
+        fixture.create([(path, meta, body)])
+        args = argparse.Namespace(task="AR-0001", json=True, observed_at=None)
+        with patch.object(
+            sqlite_tests.CORE, "config", return_value={"projects_root": str(fixture.root)}
+        ):
+            for field in ("title", "summary", "next_action"):
+                with self.subTest(field=field):
+                    unsafe = {**meta, field: "C:" + "\\Users\\example\\private"}
+                    with closing(sqlite3.connect(fixture.database)) as connection:
+                        connection.execute(
+                            "UPDATE tasks SET meta_json=? WHERE id=?",
+                            (json.dumps(unsafe), "AR-0001"),
+                        )
+                        connection.commit()
+                    for dispatch in (resume_card_runtime.dispatch, campaign_runtime.dispatch):
+                        output = io.StringIO()
+                        with (
+                            redirect_stdout(output),
+                            self.assertRaisesRegex(RuntimeError, "absolute Windows user path"),
+                        ):
+                            dispatch(args, sqlite_tests.CORE)
+                        self.assertEqual("", output.getvalue())
 
 
 class CampaignTests(unittest.TestCase):
