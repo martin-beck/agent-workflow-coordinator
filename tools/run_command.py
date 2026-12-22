@@ -36,7 +36,13 @@ def cmd_run(runtime: Any, args: argparse.Namespace) -> int:  # noqa: C901
             returncode=returncode,
             recorded_at=runtime.now(),
         )
-        runtime.mutate(result, "execution-result", policy)
+        try:
+            runtime.mutate(result, "execution-result", policy)
+        except Exception:
+            runtime.append_command_result(
+                args.task, args.owner, command_hash, returncode, timed_out
+            )
+            raise
         _, recorded, _ = runtime.locate(args.task)
         execution_revision = int(recorded["task_revision"])
     if hasattr(args, "retry_circuit_reservation"):
@@ -49,16 +55,28 @@ def cmd_run(runtime: Any, args: argparse.Namespace) -> int:  # noqa: C901
             if returncode
             else None
         )
-        runtime.mutate(args, "retry-circuit-resolve", policy)
+        try:
+            runtime.mutate(args, "retry-circuit-resolve", policy)
+        except Exception:
+            runtime.append_command_result(
+                args.task, args.owner, command_hash, returncode, timed_out
+            )
+            raise
         _, current, _ = runtime.locate(args.task)
         execution_revision = int(current["task_revision"])
     if hasattr(args, "autonomy_limits_policy"):
-        _, current, _ = runtime.locate(args.task)
-        args.expected_revision = int(current["task_revision"])
-        args.autonomy_returncode = returncode
-        args.autonomy_diff_bytes = runtime.al.diff_bytes(runtime.ROOT)
-        args._autonomy_limits_phase = "record"
-        runtime.mutate(args, "autonomy-limits-record", policy)
+        try:
+            _, current, _ = runtime.locate(args.task)
+            args.expected_revision = int(current["task_revision"])
+            args.autonomy_returncode = returncode
+            args.autonomy_diff_bytes = runtime.al.diff_bytes(runtime.ROOT)
+            args._autonomy_limits_phase = "record"
+            runtime.mutate(args, "autonomy-limits-record", policy)
+        except Exception:
+            runtime.append_command_result(
+                args.task, args.owner, command_hash, returncode, timed_out
+            )
+            raise
         _, current, _ = runtime.locate(args.task)
         execution_revision = int(current["task_revision"])
     try:

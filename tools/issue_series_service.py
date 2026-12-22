@@ -294,7 +294,8 @@ def create_sqlite_issue_series(
         recorded_at=now(),
     )
     try:
-        write_sqlite_projections(backend.load_tasks(), already_locked=True, policy=policy)
+        tasks, events = backend.load_tasks_with_events()
+        write_sqlite_projections(tasks, already_locked=True, policy=policy, events=events)
     except Exception as error:
         identity = cast(Meta, receipt["series_identity"])
         raise StorageCommittedError(
@@ -474,7 +475,8 @@ def _record_issue_series_publication(
             backend.resolve_issue_series_publication(repository, issue_number, record)
         else:
             backend.record_issue_series_publication(repository, issue_number, record)
-        write_sqlite_projections(backend.load_tasks(), already_locked=True)
+        tasks, events = backend.load_tasks_with_events()
+        write_sqlite_projections(tasks, already_locked=True, events=events)
     elif resolve:
         _git_resolve_issue_series_publication(record)
     else:
