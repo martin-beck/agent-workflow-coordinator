@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.23 - 2026-12-22
+
+- Repair SQLite campaign and resume-card views for large histories with verified
+  bounded projections, while retaining full-authority privacy validation.
+- Reject private paths in decoded nested task and session metadata, including
+  Windows paths, before rendering either view.
+- Oversized history with an unverifiable redacted boundary still fails closed;
+  projection recovery for that case remains tracked as AR-0150.
+
 ## 0.7.22 - 2026-12-22
 
 - Bound SQLite task projections while preserving complete authoritative task
