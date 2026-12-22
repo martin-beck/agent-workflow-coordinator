@@ -12,6 +12,7 @@ import multiprocessing
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import jsonschema
 
@@ -879,6 +880,19 @@ class RetryCircuitTests(unittest.TestCase):
         self.assertEqual(5, runtime.meta["task_revision"])
         self.assertEqual(0, len(runtime.meta["retry_circuit"]["reservations"]))
         self.assertIn("journal", runtime.calls)
+
+    def test_journal_failure_after_execution_keeps_reservation_and_warns_against_retry(
+        self,
+    ) -> None:
+        runtime = FailingRunRuntime()
+        args = argparse.Namespace(task="AR-0001", owner="worker", command=["effect"])
+        with (
+            patch.object(runtime, "append_command_result", side_effect=OSError("disk failed")),
+            self.assertRaisesRegex(RuntimeError, "COMMAND_RESULT_UNKNOWN.*before any retry"),
+        ):
+            run_command.cmd_run(runtime, args)
+        self.assertEqual("b" * 32, runtime.meta["retry_circuit"]["reservations"][0]["id"])
+        self.assertNotIn("retry-circuit-complete", runtime.calls)
 
     def test_autonomy_accounting_failure_preserves_command_journal(self) -> None:
         runtime = FailingRunRuntime()

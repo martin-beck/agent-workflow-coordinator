@@ -64,14 +64,20 @@ def cmd_run(runtime: Any, args: argparse.Namespace) -> int:  # noqa: C901
         )
         args.retry_circuit_classification = "SUBPROCESS_TIMEOUT" if timed_out else "EXIT"
         args.autonomy_returncode = returncode
-        runtime.append_command_result(
-            args.task,
-            args.owner,
-            command_hash,
-            returncode,
-            timed_out,
-            args.retry_circuit_reservation,
-        )
+        try:
+            runtime.append_command_result(
+                args.task,
+                args.owner,
+                command_hash,
+                returncode,
+                timed_out,
+                args.retry_circuit_reservation,
+            )
+        except Exception as error:
+            raise RuntimeError(
+                "COMMAND_RESULT_UNKNOWN: command ran but its result could not be durably "
+                "journaled; retain the reservation and inspect side effects before any retry"
+            ) from error
         if hasattr(args, "autonomy_limits_policy"):
             args.autonomy_diff_bytes = runtime.al.diff_bytes(runtime.ROOT)
         args.note = (

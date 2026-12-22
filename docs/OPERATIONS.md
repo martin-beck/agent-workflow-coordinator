@@ -256,6 +256,10 @@ files remain usable; `migrate --to git` explicitly exports current SQLite state 
 authority back. The equivalence check includes task metadata, hierarchy edges, session snapshots,
 and checkpoints. SQLite-to-Git migration refuses to proceed when SQLite contains identity-bound
 command-result records because their export is not yet implemented; retain the SQLite authority.
+Command result journaling shares the authority migration lock, so a command finishing during a
+migration records its result in the selected backend before recording its completion receipt. If
+journaling fails after execution, `COMMAND_RESULT_UNKNOWN` retains its retry slot: inspect
+the command side effects and existing journal before any retry; the result may already be durable.
 Directives remain in their tracked Git journal and are validated by `doctor`;
 their command path remains Git-authority-only until a separately reviewed SQLite directive backend
 exists. Never edit the selector to perform migration.

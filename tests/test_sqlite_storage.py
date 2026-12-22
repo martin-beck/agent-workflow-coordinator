@@ -97,6 +97,17 @@ def _commit_then_crash_before_projection(database: str, tasks_root: str) -> None
         CORE.mutate(arguments, "claim")
 
 
+def _migration_journal_process(started: Any, completed: Any, errors: Any) -> None:
+    """Append through the real CLI journal in a separate process."""
+    try:
+        started.set()
+        CORE.append_command_result("AR-0001", "worker", "a" * 64, 0, False, "b" * 32)
+    except BaseException as error:
+        errors.put((type(error).__name__, str(error)))
+    finally:
+        completed.set()
+
+
 def task(
     task_id: str, *, status: str = "open", revision: int = 1, **changes: object
 ) -> tuple[Path, dict[str, Any], str]:
@@ -2579,6 +2590,90 @@ class SQLiteStorageTest(unittest.TestCase):
                 ).fetchall(),
             )
         self.assertEqual([], CORE.legacy_command_results())
+
+    def test_journal_process_waits_for_git_to_sqlite_migration(self) -> None:
+        self.configure_core()
+        self.write_git_tasks([task("AR-0001")])
+        context = multiprocessing.get_context("fork")
+        started = context.Event()
+        completed = context.Event()
+        errors = context.Queue()
+        original = CORE.legacy_command_results
+        worker = context.Process(
+            target=_migration_journal_process, args=(started, completed, errors)
+        )
+
+        def snapshot() -> list[dict[str, Any]]:
+            records = cast(list[dict[str, Any]], original())
+            worker.start()
+            self.assertTrue(started.wait(10))
+            self.assertFalse(completed.wait(0.3))
+            return records
+
+        def fixture_sqlite_backend(guard: Any) -> SQLiteBackend:
+            guard.assert_owned()
+            return SQLiteBackend(self.database, BINDING, self.tasks)
+
+        completed_git = subprocess.CompletedProcess([], 0, "b" * 40 + "\n", "")
+        with (
+            patch.object(CORE, "sync_replica_before_write"),
+            patch.object(CORE, "run", return_value=completed_git),
+            patch.object(CORE, "legacy_command_results", side_effect=snapshot),
+            patch.object(CORE, "mutating_sqlite_backend", side_effect=fixture_sqlite_backend),
+            patch("builtins.print"),
+        ):
+            CORE.cmd_migrate(argparse.Namespace(to="sqlite"))
+            self.assertTrue(completed.wait(20))
+            worker.join(20)
+        self.assertEqual(0, worker.exitcode)
+        self.assertTrue(errors.empty())
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(
+                [("b" * 32,)],
+                connection.execute(
+                    "SELECT reservation_id FROM command_result_reservations"
+                ).fetchall(),
+            )
+
+    def test_journal_process_waits_for_sqlite_to_git_migration(self) -> None:
+        self.configure_core()
+        self.write_git_tasks([task("AR-0001")])
+        completed_git = subprocess.CompletedProcess([], 0, "b" * 40 + "\n", "")
+        with (
+            patch.object(CORE, "sync_replica_before_write"),
+            patch.object(CORE, "run", return_value=completed_git),
+            patch("builtins.print"),
+        ):
+            CORE.cmd_migrate(argparse.Namespace(to="sqlite"))
+        context = multiprocessing.get_context("fork")
+        started = context.Event()
+        completed = context.Event()
+        errors = context.Queue()
+        worker = context.Process(
+            target=_migration_journal_process, args=(started, completed, errors)
+        )
+        original_atomic = CORE.atomic
+
+        def switch(path: Path, text: str) -> None:
+            if path == CORE.BACKEND_CONFIG:
+                worker.start()
+                self.assertTrue(started.wait(10))
+                self.assertFalse(completed.wait(0.3))
+            original_atomic(path, text)
+
+        sqlite_backend = SQLiteBackend(self.database, BINDING, self.tasks)
+        sqlite_backend.mutation_scope = lambda: CORE.locked()
+        with (
+            patch.object(CORE, "atomic", side_effect=switch),
+            patch.object(CORE, "mutating_sqlite_backend", return_value=sqlite_backend),
+            patch("builtins.print"),
+        ):
+            CORE.cmd_migrate(argparse.Namespace(to="git"))
+            self.assertTrue(completed.wait(20))
+            worker.join(20)
+        self.assertEqual(0, worker.exitcode)
+        self.assertTrue(errors.empty())
+        self.assertEqual("b" * 32, CORE.legacy_command_results()[0]["reservation_id"])
 
     def test_command_journal_follows_sqlite_to_git_selector_switch(self) -> None:
         import threading
