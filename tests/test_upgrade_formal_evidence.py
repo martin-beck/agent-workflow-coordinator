@@ -107,6 +107,10 @@ class UpgradeFormalEvidenceTests(unittest.TestCase):
         for relative, expected in evidence["implementation_snapshot"]["files"].items():
             self.assertEqual(expected, digest(relative), relative)
 
+    def test_projection_privacy_implementation_is_in_snapshot(self) -> None:
+        evidence = json.loads(EVIDENCE.read_text(encoding="utf-8"))
+        self.assertIn("tools/private_history.py", evidence["implementation_snapshot"]["files"])
+
     def test_snapshot_revision_is_an_ancestor_of_test_head(self) -> None:
         evidence = json.loads(EVIDENCE.read_text(encoding="utf-8"))
         revision = evidence["implementation_snapshot"]["revision"]

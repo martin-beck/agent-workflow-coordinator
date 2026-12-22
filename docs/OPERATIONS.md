@@ -82,6 +82,13 @@ Known network filesystem types fail closed because WAL shared memory is a same-h
 contract. `SQLITE_BUSY_TIMEOUT`, `SQLITE_CORRUPT`, `SQLITE_BINDING_MISMATCH` and
 `SQLITE_COMMITTED_EXPORT_FAILED` are stable operator classifications.
 
+SQLite retains complete task bodies in the authority. Generated task Markdown is bounded: only
+an exact, verified suffix of generated history can be omitted, and the projection marks omissions.
+Use `handoffctl task-history TASK` to inspect the full task after privacy validation. If the task
+description or metadata cannot fit, projection-dependent mutations fail before commit; a separate
+unprojectable task can therefore temporarily block them (tracked in issue #1353). SQLite-to-Git
+migration refuses a lossy export. Repair or redact the authority, not the generated Markdown.
+
 Git-backend mutations and SQLite projection writes take an exclusive lock stored below Git's common
 directory, so all worktrees of one local clone serialize through the same file. Git snapshots and
 status checks take a shared lock. The default lock deadline is 10 seconds, the internal Git/GitHub

@@ -482,6 +482,7 @@ class IssueSeriesServiceCoverageTests(unittest.TestCase):
         record: Meta = {"publication_key": key, "manifest_digest": DIGEST, "status": "ambiguous"}
         backend = MagicMock()
         backend.load_tasks.return_value = []
+        backend.load_tasks_with_events.return_value = ([], {})
         with (
             patch.object(service, "SQLiteBackend", type(backend), create=True),
             patch.object(service, "storage_backend", return_value=backend, create=True),

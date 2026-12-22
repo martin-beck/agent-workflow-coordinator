@@ -19,7 +19,7 @@ from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from unittest.mock import patch
 
 from fixture_ids import project_uuid
@@ -301,6 +301,241 @@ def binding_recovery_args(**changes: object) -> argparse.Namespace:
 
 
 class SQLiteStorageTest(unittest.TestCase):
+    def test_projection_preserves_timestamped_description_with_verified_history(self) -> None:
+        from tools.private_history import sqlite_task_projection
+
+        description = "# Task\n\n- 2026-01-01T00:00:00Z: description, not history\n"
+        events = [(1, "2026-01-01T00:00:00Z", "imported", "import")]
+        body = description
+        for revision in range(2, 302):
+            at = "2026-01-01T00:00:00Z"
+            note = f"event {revision} " + "unicode-ä" * 80
+            body = CORE._transition_note(body, note, at)
+            events.append((revision, at, note, "update"))
+        projected = sqlite_task_projection({"task_revision": 301}, body, events)
+        self.assertIn(description, projected)
+        self.assertIn("Earlier task history omitted", projected)
+        self.assertLessEqual(len(projected.encode()), 200000)
+        self.assertEqual(projected, sqlite_task_projection({"task_revision": 301}, body, events))
+
+    def test_unverified_history_is_not_trimmed(self) -> None:
+        from tools.private_history import sqlite_task_projection
+
+        body = "# Task\n\n" + "- 2026-01-01T00:00:00Z: description\n\n" * 7000
+        for events in (
+            [],
+            [(1, "2026-01-01T00:00:00Z", "description", "import")],
+            [(2, "2026-01-01T00:00:00Z", "description", "unknown")],
+            [(3, "2026-01-01T00:00:00Z", "description", "update")],
+        ):
+            with (
+                self.subTest(events=events),
+                self.assertRaisesRegex(RuntimeError, "no verified history boundary"),
+            ):
+                sqlite_task_projection({"task_revision": 2}, body, events)
+
+    def test_decoded_metadata_windows_path_rejected(self) -> None:
+        from tools.private_history import sqlite_projection_errors
+
+        self.configure_core(backend="sqlite")
+        path, meta, body = task("AR-0001")
+        meta["summary"] = "C:\\Users\\person\\private"
+        self.assertTrue(sqlite_projection_errors(vars(CORE), [(self.tasks / path, meta, body)]))
+
+    def test_event_history_stops_at_nonbody_unknown_and_broken_revision(self) -> None:
+        from tools.private_history import sqlite_event_history
+
+        at = "2026-01-01T00:00:00Z"
+        first = CORE._transition_note("description", "same note", at)
+        body = CORE._transition_note(first, "same note", at)
+        events = [(1, at, "import", "import"), (2, at, "same note", "update")]
+        events += [(3, at, "Recorded live worktree state.", "reconcile")]
+        events += [(4, at, "same note", "update")]
+        prefix, suffix = sqlite_event_history(body, 4, events)
+        self.assertEqual("description", prefix)
+        self.assertEqual(2, len(suffix))
+        for event in (
+            (3, at, "changed", "unknown"),
+            (3, at, "redacted", "repair-private-history"),
+            (2, at, "same note", "reconcile"),
+        ):
+            broken = [events[0], events[1], event, events[3]]
+            with self.subTest(event=event):
+                prefix, suffix = sqlite_event_history(body, 4, broken)
+                self.assertEqual(first, prefix)
+                self.assertEqual(1, len(suffix))
+
+    def test_large_imported_description_fails_closed_even_after_valid_event(self) -> None:
+        from tools.private_history import sqlite_task_projection
+
+        at = "2026-01-01T00:00:00Z"
+        description = "# Task\n" + "- 2026-01-01T00:00:00Z: description\n\n" * 7000
+        body = CORE._transition_note(description, "a new event", at)
+        events = [(1, at, "import", "import"), (2, at, "a new event", "update")]
+        with self.assertRaisesRegex(RuntimeError, "description or metadata"):
+            sqlite_task_projection({"task_revision": 2}, body, events)
+
+    def test_unprojectable_other_task_rejects_claim_before_commit(self) -> None:
+        self.configure_core(backend="sqlite")
+        first_path, first_meta, first_body = task("AR-0001")
+        second_path, second_meta, _ = task("AR-0002")
+        backend = self.create(
+            [(first_path, first_meta, first_body), (second_path, second_meta, "# " + "x" * 200001)]
+        )
+        with self.assertRaisesRegex(RuntimeError, "AR-0002.*description or metadata"):
+            CORE.mutate(
+                argparse.Namespace(task="AR-0001", owner="worker", lease_minutes=10), "claim"
+            )
+        self.assertEqual("open", backend.load_tasks()[0][1]["status"])
+        self.assertEqual(1, backend.load_tasks()[0][1]["task_revision"])
+
+    def test_command_result_survives_unprojectable_other_task(self) -> None:
+        self.configure_core(backend="sqlite")
+        first_path, first_meta, first_body = task("AR-0001")
+        second_path, second_meta, _ = task("AR-0002")
+        backend = self.create(
+            [(first_path, first_meta, first_body), (second_path, second_meta, "# " + "x" * 200001)]
+        )
+        writer = CORE.mutating_sqlite_backend()
+        writer.append_command_result("AR-0001", "worker", "a" * 64, 0, "EXIT", "2026-01-01")
+        self.assertTrue(backend.has_command_result("AR-0001", "worker", "a" * 64))
+
+    def test_execution_result_survives_unprojectable_other_task(self) -> None:
+        from test_sqlite_execution_envelope_durability import SQLiteExecutionEnvelopeDurabilityTests
+
+        self.configure_core(backend="sqlite")
+        first_path, first_meta, first_body = task("AR-0001")
+        second_path, second_meta, _ = task("AR-0002")
+        backend = self.create(
+            [(first_path, first_meta, first_body), (second_path, second_meta, "# " + "x" * 200001)]
+        )
+        execution_id = project_uuid("1")
+        envelope = SQLiteExecutionEnvelopeDurabilityTests.envelope(execution_id)
+        result = SQLiteExecutionEnvelopeDurabilityTests.result(execution_id)
+        backend.record_execution_envelope(envelope)
+        writer = CORE.mutating_sqlite_backend()
+        self.assertEqual(result, writer.record_execution_result(result))
+        self.assertEqual([result], backend.load_execution_results())
+
+    def test_projection_plan_rejects_private_checkpoint_before_commit(self) -> None:
+        self.configure_core(backend="sqlite")
+        path, meta, body = task("AR-0001")
+        backend = self.create([(path, meta, body)])
+        at = "2026-09-08T00:00:00+00:00"
+        writer = CORE.mutating_sqlite_backend()
+
+        def private_checkpoint(updated: dict[str, Any]) -> dict[str, Any]:
+            state = dict(updated, next_action="inspect /" + "home/person/private")
+            return cast(dict[str, Any], CORE.build_checkpoint(state, body, "a" * 40, at))
+
+        with self.assertRaisesRegex(RuntimeError, "home|private"):
+            writer.mutate(
+                "AR-0001",
+                1,
+                "update",
+                at,
+                lambda _meta, tasks: ("ok", CORE._transition_note(tasks[0][2], "ok", at)),
+                checkpoint_factory=private_checkpoint,
+            )
+        self.assertEqual(1, backend.load_tasks()[0][1]["task_revision"])
+        self.assertEqual([], backend.load_checkpoint_records())
+
+    def test_large_sqlite_projection_retains_authority_and_recovers(self) -> None:
+        self.configure_core(backend="sqlite")
+        path, meta, _ = task("AR-0001")
+        backend = self.create([(path, meta, "# Original description\n")])
+        for revision in range(1, 301):
+            at = "2026-09-08T00:00:00Z"
+            note = f"event {revision} " + "unicode-ä" * 80
+            backend.mutate(
+                "AR-0001",
+                revision,
+                "update",
+                at,
+                lambda _meta, tasks: (note, CORE._transition_note(tasks[0][2], note, at)),  # noqa: B023
+            )
+        body = backend.load_tasks()[0][2]
+        CORE.export_sqlite_projections()
+        projected = (self.tasks / path.name).read_text()
+        self.assertLessEqual(len(projected.encode()), 200000)
+        self.assertIn("# Original description", projected)
+        self.assertIn("Earlier task history omitted", projected)
+        self.assertEqual(body, backend.load_tasks()[0][2])
+        CORE.export_sqlite_projections()
+        self.assertEqual(projected, (self.tasks / path.name).read_text())
+        CORE.mutate(argparse.Namespace(task="AR-0001", owner="worker", lease_minutes=10), "claim")
+        self.assertEqual(302, backend.load_tasks()[0][1]["task_revision"])
+        self.assertTrue(backend.load_tasks()[0][2].startswith(body))
+
+    def test_large_description_rejected_before_projection(self) -> None:
+        from tools.private_history import sqlite_task_projection
+
+        with self.assertRaisesRegex(RuntimeError, "description or metadata"):
+            sqlite_task_projection({}, "x" * 200001)
+
+    def test_existing_large_history_is_not_migrated_lossily(self) -> None:
+        self.configure_core(backend="sqlite")
+        path, meta, _ = task("AR-0001")
+        backend = self.create([(path, meta, "# Test\n")])
+        for revision in range(1, 251):
+            at = "2026-09-08T00:00:00Z"
+            note = f"event {revision} " + "x" * 1000
+            backend.mutate(
+                "AR-0001",
+                revision,
+                "update",
+                at,
+                lambda _meta, tasks: (note, CORE._transition_note(tasks[0][2], note, at)),  # noqa: B023
+            )
+        body = backend.load_tasks()[0][2]
+        CORE.export_sqlite_projections()
+        with self.assertRaisesRegex(RuntimeError, "migration would lose task history"):
+            CORE.cmd_migrate(argparse.Namespace(to="git"))
+        self.assertEqual("sqlite", CORE.backend_selection()["backend"])
+        self.assertEqual(body, backend.load_tasks()[0][2])
+
+    def test_omitted_history_still_checked_for_privacy(self) -> None:
+        self.configure_core(backend="sqlite")
+        path, meta, _ = task("AR-0001")
+        private = "/" + "/".join(("home", "person", "secret"))
+        body = "# Test\n\n- 2026-09-08T00:00:00Z: " + private + "\n\n"
+        body += "".join(
+            f"- 2026-09-08T00:00:00Z: {index} " + "x" * 1000 + "\n\n" for index in range(250)
+        )
+        self.create([(path, meta, body)])
+        with self.assertRaisesRegex(RuntimeError, "privacy|private|home"):
+            CORE.export_sqlite_projections()
+
+    def test_large_essential_body_rejects_mutation_before_commit(self) -> None:
+        self.configure_core(backend="sqlite")
+        path, meta, _ = task("AR-0001")
+        backend = self.create([(path, meta, "# " + "x" * 200001)])
+        with self.assertRaisesRegex(RuntimeError, "description or metadata"):
+            CORE.mutate(
+                argparse.Namespace(task="AR-0001", owner="worker", lease_minutes=10), "claim"
+            )
+        self.assertEqual(1, backend.load_tasks()[0][1]["task_revision"])
+
+    def test_task_history_reads_full_sqlite_body(self) -> None:
+        import contextlib
+        import io
+
+        self.configure_core(backend="sqlite")
+        path, meta, _ = task("AR-0001")
+        body = "# Complete task\n\n" + "".join(
+            f"- 2026-09-08T00:00:00Z: {index} " + "x" * 1000 + "\n\n" for index in range(250)
+        )
+        self.create([(path, meta, body)])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(
+                0,
+                CORE.dispatch_read_only_command(
+                    argparse.Namespace(cmd="task-history", task="AR-0001")
+                ),
+            )
+        self.assertEqual(body, output.getvalue())
+
     def acceptance_fixture(self) -> tuple[SQLiteBackend, argparse.Namespace]:
         self.configure_core(backend="sqlite")
         old = {
@@ -854,22 +1089,9 @@ class SQLiteStorageTest(unittest.TestCase):
         backend = self.create([(path, meta, body)])
         self.configure_core(backend="sqlite")
         before = backend.load_tasks()[0]
-        with patch.object(CORE, "export_sqlite_projections"):
-            CORE.mutate(
-                argparse.Namespace(task="AR-0001", owner="worker", lease_minutes=10), "claim"
-            )
-        before = backend.load_tasks()[0]
         with self.assertRaisesRegex(RuntimeError, "Windows"):
             CORE.mutate(
-                argparse.Namespace(
-                    task="AR-0001",
-                    owner="worker",
-                    expected_revision=2,
-                    status=None,
-                    note="Safe note.",
-                    summary="C:\\Users\\second\\file",
-                ),
-                "update",
+                argparse.Namespace(task="AR-0001", owner="worker", lease_minutes=10), "claim"
             )
         self.assertEqual(before, backend.load_tasks()[0])
 
@@ -979,6 +1201,34 @@ class SQLiteStorageTest(unittest.TestCase):
             CORE.repair_private_history(args)
         self.assertEqual(2, backend.load_tasks()[0][1]["task_revision"])
         self.assertNotIn("user/file", backend.load_tasks()[0][2])
+
+    def test_multiple_private_histories_can_be_repaired_incrementally(self) -> None:
+        entry = "- 2026-09-08T00:00:00+00:00: private /" + "home/user/file.\n"
+        first_path, first_meta, _ = task("AR-0001")
+        second_path, second_meta, _ = task("AR-0002")
+        backend = self.create(
+            [
+                (first_path, first_meta, "# Test\n\n" + entry),
+                (second_path, second_meta, "# Test\n\n" + entry),
+            ]
+        )
+        self.configure_core(backend="sqlite")
+        for task_id in ("AR-0001", "AR-0002"):
+            args = argparse.Namespace(
+                task=task_id,
+                expected_revision=1,
+                entry_sha256=hashlib.sha256(entry.encode()).hexdigest(),
+                history_start=8,
+            )
+            if task_id == "AR-0001":
+                with self.assertRaisesRegex(
+                    CORE.StorageCommittedError, "SQLITE_COMMITTED_EXPORT_FAILED"
+                ):
+                    CORE.repair_private_history(args)
+            else:
+                CORE.repair_private_history(args)
+        self.assertEqual([2, 2], [meta["task_revision"] for _, meta, _ in backend.load_tasks()])
+        self.assertTrue(all("user/file" not in body for _, _, body in backend.load_tasks()))
 
     def test_private_history_repair_rolls_back_event_updates_on_failure(self) -> None:
         entry = "- 2026-09-08T00:00:00+00:00: private /" + "home/user/file.\n"
@@ -2478,8 +2728,7 @@ class SQLiteStorageTest(unittest.TestCase):
         self.create()
         self.assertEqual([], CORE.storage_backend().load_session_records())
         tasks = CORE.all_tasks()
-        with patch.object(CORE, "storage_backend", return_value=CORE.GitBackend()):
-            CORE.write_sqlite_projections(tasks)
+        CORE.write_sqlite_projections(tasks)
         CORE.export_sqlite_projections()
         CORE.append_command_result("AR-0001", "worker", "f" * 64, 0, False)
         with patch("builtins.print") as output:

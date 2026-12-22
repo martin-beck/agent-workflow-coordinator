@@ -519,7 +519,9 @@ def mutating_sqlite_backend(
             CONTROL_BINDING,
         )
     ):
-        return SQLiteBackend(DATABASE, project_binding(), TASKS)
+        backend = SQLiteBackend(DATABASE, project_binding(), TASKS)
+        backend.precommit = lambda connection: sqlite_projection_precommit(backend, connection)
+        return backend
     from tools.mutation_fence import MutationFence
     from tools.rollback_control_store import SQLiteBarrierSessionStore, SQLiteRollbackControlStore
 
@@ -543,7 +545,7 @@ def mutating_sqlite_backend(
         CONTROL_BINDING,
         CONTROL_LOCK,
     )
-    return bind_released_sqlite_backend(
+    backend = bind_released_sqlite_backend(
         DATABASE,
         binding,
         TASKS,
@@ -551,6 +553,8 @@ def mutating_sqlite_backend(
         locked if common_guard is None else lambda: _owned_lock(common_guard),
         admitted.identity,
     )
+    backend.precommit = lambda connection: sqlite_projection_precommit(backend, connection)
+    return backend
 
 
 def provision_sqlite_barrier() -> None:
@@ -1839,6 +1843,8 @@ def validate(
     errors.extend(session_validation_errors())
     errors.extend(directive_validation_errors())
     errors.extend(privacy_errors())
+    if backend_selection()["backend"] == "sqlite":
+        errors.extend(private_history.sqlite_projection_errors(globals(), tasks))
     if live:
         del live_state
     return errors
@@ -2220,47 +2226,37 @@ def write_checkpoint_projections(checkpoint_records: list[Meta]) -> list[Path]:
     return [checkpoint_path(ROOT, task_id) for task_id in by_task]
 
 
+def sqlite_projection_precommit(backend: SQLiteBackend, connection: Any) -> None:
+    private_history.sqlite_projection_plan(
+        globals(),
+        backend._load(connection),
+        backend._load_projection_events(connection),
+        *backend._load_projection_records(connection),
+    )
+
+
 def write_sqlite_projections(
     tasks: list[Task],
     *,
     already_locked: bool = False,
     policy: EvidencePolicy | None = None,
+    events: dict[str, list[tuple[int, str, str, str]]] | None = None,
+    records: tuple[list[Meta], list[Meta], list[Meta], list[Meta]] | None = None,
 ) -> list[Path]:
     """Regenerate Markdown projections."""
-    selected_policy = policy_snapshot(policy)
-    with contextlib.nullcontext() if already_locked else locked():
-        expected = {path.resolve() for path, _, _ in tasks}
-        for path, meta, body in tasks:
-            write_task(path, meta, body)
-        for path in TASKS.glob("AR-*.md"):
-            if path.resolve() not in expected:
-                path.unlink()
-        views = rendered_task_views(tasks)
-        for target, content in views.items():
-            atomic(target, content)
-        backend = storage_backend()
-        issue_series_paths = issue_series_service.sqlite_projection_paths(backend)
-        require_policy_unchanged(ROOT, selected_policy)
-        errors = validate(live=False, policy=selected_policy)
-        if errors:
-            raise RuntimeError("projection validation failed:\n" + "\n".join(errors))
-        session_records = backend.load_session_records()
-        session_paths = write_session_projections(session_records)
-        checkpoint_records = backend.load_checkpoint_records()
-        checkpoint_paths = write_checkpoint_projections(checkpoint_records)
-        return [
-            *[path for path, _, _ in tasks],
-            *views,
-            *issue_series_paths,
-            *session_paths,
-            *checkpoint_paths,
-        ]
+    return private_history.write_sqlite_projections(
+        globals(),
+        tasks,
+        already_locked=already_locked,
+        policy=policy,
+        events=events,
+        records=records,
+    )
 
 
 def export_sqlite_projections(policy: EvidencePolicy | None = None) -> list[Path]:
     """Regenerate SQLite projections."""
-    selected_policy = policy_snapshot(policy)
-    return write_sqlite_projections(all_tasks(), policy=selected_policy)
+    return private_history.export_sqlite_projections(globals(), policy)
 
 
 def refresh_sqlite_live_state() -> State | None:
@@ -3522,6 +3518,7 @@ def mutate_sqlite(
             return build_checkpoint(updated, selected[2], str(args.source_commit), at)
 
         checkpoint_factory = make_checkpoint_record
+
     backend.mutate(
         args.task,
         expected,
@@ -4499,6 +4496,7 @@ def cmd_migrate(args: argparse.Namespace) -> None:  # noqa: C901
         backend = mutating_sqlite_backend()
 
         def project(tasks: list[Task]) -> None:
+            private_history.require_lossless_git_export(tasks)
             write_sqlite_projections(tasks, already_locked=True, policy=policy)
 
         def switch() -> None:
@@ -4654,6 +4652,8 @@ def dispatch_roles_command(args: argparse.Namespace) -> int:
 def dispatch_read_only_command(args: argparse.Namespace) -> int:
     if args.cmd == "snapshot":
         cmd_snapshot(args.task)
+    elif args.cmd == "task-history":
+        private_history.print_task_history(globals(), args.task)
     elif args.cmd == "resume-card":
         return resume_card_runtime.dispatch(args, sys.modules[__name__])
     elif args.cmd == "campaign":
@@ -4730,7 +4730,15 @@ def dispatch_side_effect_command(args: argparse.Namespace) -> bool:
 def dispatch_returning_command(args: argparse.Namespace) -> int | None:
     if args.cmd == "roles":
         return dispatch_roles_command(args)
-    if args.cmd in ("snapshot", "resume-card", "campaign", "board", "metrics", "preflight"):
+    if args.cmd in (
+        "snapshot",
+        "task-history",
+        "resume-card",
+        "campaign",
+        "board",
+        "metrics",
+        "preflight",
+    ):
         return dispatch_read_only_command(args)
     if args.cmd == "retry-circuit":
         return dispatch_retry_circuit(args)
@@ -4835,6 +4843,8 @@ def main() -> int:
     role.add_argument("--assignment-id", required=True)
     item = commands.add_parser("snapshot")
     item.add_argument("--task")
+    item = commands.add_parser("task-history")
+    item.add_argument("task")
     resume_card.add_command_parser(commands)
     __import__("tools.campaign", fromlist=["add_command_parser"]).add_command_parser(commands)
     issue_series_service.add_cli_parser(commands)

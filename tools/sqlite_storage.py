@@ -716,6 +716,7 @@ class SQLiteBackend:
         self.binding = binding
         self.tasks_root = tasks_root
         self.mutation_scope = mutation_scope
+        self.precommit: Callable[[sqlite3.Connection], None] | None = None
         if backend_binding is not None:
             if _admission_capability is not _FACTORY_SENTINEL:
                 raise ValueError("bound SQLite backend must be created by its adapter factory")
@@ -788,7 +789,7 @@ class SQLiteBackend:
             self.backend_binding.assert_current()
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(self, *, validate_projection: bool = True) -> Iterator[sqlite3.Connection]:
         if self.backend_binding is not None and not isinstance(
             self.backend_binding, (SQLiteAuthorityBinding, SQLiteMutationBinding)
         ):
@@ -809,6 +810,8 @@ class SQLiteBackend:
                     raise RuntimeError("SQLITE_BACKEND_INACTIVE: retry using the selected backend")
                 self._assert_mutation_binding()
                 yield connection
+                if validate_projection and self.precommit is not None:
+                    self.precommit(connection)
                 self._assert_mutation_binding()
                 assert_sidecars()
                 connection.commit()
@@ -823,10 +826,10 @@ class SQLiteBackend:
             connection.close()
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, validate_projection: bool = True) -> Iterator[sqlite3.Connection]:
         """Run the mutation under the optional provisioned fence scope."""
         scope = self.mutation_scope() if self.mutation_scope is not None else nullcontext()
-        with scope, self._transaction() as connection:
+        with scope, self._transaction(validate_projection=validate_projection) as connection:
             yield connection
 
     def _load(self, connection: sqlite3.Connection) -> list[Task]:
@@ -851,6 +854,103 @@ class SQLiteBackend:
             raise _translate(error) from error
         finally:
             connection.close()
+
+    def load_tasks_with_events(
+        self,
+    ) -> tuple[list[Task], dict[str, list[tuple[int, str, str, str]]]]:
+        """Read task bodies and their event provenance from one SQLite snapshot."""
+        connection = self._connect(read_only=True)
+        try:
+            connection.execute("BEGIN")
+            return self._load(connection), self._load_projection_events(connection)
+        except sqlite3.Error as error:
+            raise _translate(error) from error
+        finally:
+            connection.close()
+
+    def load_projection_snapshot(self) -> tuple[Any, ...]:
+        """Capture task, event and structured records in one read transaction."""
+        connection = self._connect(read_only=True)
+        try:
+            connection.execute("BEGIN")
+            return (
+                self._load(connection),
+                self._load_projection_events(connection),
+                *self._load_projection_records(connection),
+            )
+        except sqlite3.Error as error:
+            raise _translate(error) from error
+        finally:
+            connection.close()
+
+    def _load_projection_events(
+        self, connection: sqlite3.Connection
+    ) -> dict[str, list[tuple[int, str, str, str]]]:
+        events: dict[str, list[tuple[int, str, str, str]]] = {}
+        for row in connection.execute(
+            "SELECT task_id, revision, recorded_at, note, kind FROM events "
+            "ORDER BY task_id, revision"
+        ):
+            events.setdefault(str(row["task_id"]), []).append(
+                (int(row["revision"]), str(row["recorded_at"]), str(row["note"]), str(row["kind"]))
+            )
+        return events
+
+    def _load_projection_records(
+        self, connection: sqlite3.Connection
+    ) -> tuple[list[Meta], list[Meta], list[Meta], list[Meta]]:
+        """Read all structured projection records using the caller snapshot."""
+
+        def rows(table: str, query: str) -> list[sqlite3.Row]:
+            present = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type=\u0027table\u0027 AND name=?", (table,)
+            ).fetchone()
+            return list(connection.execute(query)) if present else []
+
+        sessions = [
+            json.loads(str(row["record_json"]))
+            for row in rows(
+                "session_records", "SELECT record_json FROM session_records ORDER BY sequence"
+            )
+        ]
+        checkpoints = [
+            json.loads(str(row["record_json"]))
+            for row in rows(
+                "checkpoint_records", "SELECT record_json FROM checkpoint_records ORDER BY sequence"
+            )
+        ]
+        series = [
+            {
+                "manifest": json.loads(str(row["manifest_json"])),
+                "manifest_digest": str(row["manifest_digest"]),
+                "series_identity": {
+                    "repository": str(row["repository"]),
+                    "issue_number": int(row["issue_number"]),
+                },
+            }
+            for row in rows(
+                "issue_series", "SELECT * FROM issue_series ORDER BY repository, issue_number"
+            )
+        ]
+        publications = [
+            {
+                "series_identity": {
+                    "repository": str(row["repository"]),
+                    "issue_number": int(row["issue_number"]),
+                },
+                "manifest_digest": str(row["manifest_digest"]),
+                "publication_key": str(row["publication_key"]),
+                "status": str(row["status"]),
+                "comment_id": row["comment_id"],
+                "recorded_at": str(row["recorded_at"]),
+            }
+            for row in rows(
+                "issue_series_publications",
+                "SELECT * FROM issue_series_publications "
+                "ORDER BY repository, issue_number, manifest_digest, publication_key",
+            )
+        ]
+        return sessions, checkpoints, series, publications
 
     def mutate(
         self,
@@ -1178,7 +1278,7 @@ class SQLiteBackend:
         recorded_at: str,
     ) -> None:
         """Commit command evidence independently before reconciliation can fail."""
-        with self.transaction() as connection:
+        with self.transaction(validate_projection=False) as connection:
             connection.execute(
                 """INSERT INTO command_results
                    (task_id, owner, argv_sha256, returncode, classification, recorded_at)
@@ -1509,7 +1609,7 @@ class SQLiteBackend:
         """Append one terminal outcome only after its durable execution intent exists."""
         normalized = self._normalize_execution_result(result)
         canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":"))
-        with self.transaction() as connection:
+        with self.transaction(validate_projection=False) as connection:
             self._ensure_execution_envelope_schema(connection)
             intent = connection.execute(
                 "SELECT 1 FROM execution_envelopes WHERE execution_id=?",
