@@ -13,9 +13,11 @@ import subprocess
 import sys
 import time
 import unittest
+from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
+from typing import cast
 from unittest.mock import patch
 
 from tools.linked_git_projection import (
@@ -75,6 +77,7 @@ class OriginTests(unittest.TestCase):
                             patch("tools.linked_git_projection.publication_fence"),
                             patch("tools.credential_handoff.subprocess.Popen", return_value=child),
                             patch("tools.credential_handoff.os.killpg") as kill,
+                            patch("tools.credential_handoff.time.monotonic", side_effect=[0, 0, 2]),
                             self.assertRaises(type(failure)),
                         ):
                             credential_handoff.run_envelope_subprocess(command, 1, args)
@@ -90,6 +93,60 @@ class OriginTests(unittest.TestCase):
                 self.assertEqual(0, result.returncode)
             finally:
                 os.close(descriptor)
+
+    def test_interruption_during_spawn_reaps_before_fence_release(self) -> None:
+        from contextlib import contextmanager
+
+        from tools import credential_handoff
+
+        for interrupted_by in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=interrupted_by), TemporaryDirectory() as temporary:
+                base = Path(temporary)
+                descriptor = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+                args = argparse.Namespace(
+                    _envelope_worktree_fd=descriptor,
+                    _envelope_worktree=base,
+                    _envelope_linked_projection=True,
+                    _envelope_branch="selected",
+                    _envelope_expected_head="0" * 40,
+                )
+                command = ["python", "-c", "pass", "root", json.dumps({"specification": {}})]
+                child = unittest.mock.Mock(pid=1234)
+                events: list[str] = []
+
+                @contextmanager
+                def fence(*_args: object, recorded: list[str] = events) -> Iterator[None]:
+                    try:
+                        yield
+                    finally:
+                        recorded.append("unlock")
+
+                def spawn(
+                    *_args: object,
+                    recorded: list[str] = events,
+                    signum: int = interrupted_by,
+                    result: object = child,
+                    **_kwargs: object,
+                ) -> object:
+                    recorded.append("spawn")
+                    os.kill(os.getpid(), signum)
+                    return result
+
+                child.wait.side_effect = lambda **_kwargs: events.append("reap")  # noqa: B023
+                try:
+                    with (
+                        patch("tools.linked_git_projection.publication_fence", fence),
+                        patch("tools.credential_handoff.subprocess.Popen", side_effect=spawn),
+                        patch(
+                            "tools.credential_handoff.os.killpg",
+                            side_effect=lambda *_, recorded=events: recorded.append("kill"),
+                        ),
+                        self.assertRaisesRegex(RuntimeError, "interrupted by signal"),
+                    ):
+                        credential_handoff.run_envelope_subprocess(command, 1, args)
+                    self.assertEqual(["spawn", "kill", "reap", "unlock"], events)
+                finally:
+                    os.close(descriptor)
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux signals")
     def test_coordinator_interruptions_reap_helper_before_unlocking(self) -> None:
@@ -128,7 +185,7 @@ class OriginTests(unittest.TestCase):
                         if child == 0:
                             try:
                                 credential_handoff.run_envelope_subprocess(command, 30, args)
-                            except (KeyboardInterrupt, SystemExit):
+                            except (KeyboardInterrupt, SystemExit, RuntimeError):
                                 os._exit(0)
                             os._exit(1)
                         try:
@@ -291,6 +348,73 @@ class LinkedProjectionTests(unittest.TestCase):
             check=check,
         )
         return result.stdout
+
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required")
+    def test_spawn_interruption_stops_sandbox_descendants_before_unlock(self) -> None:
+        from tools import credential_handoff
+        from tools.execution_envelope import sandboxed_envelope_command
+
+        ready = self.base / "started"
+        late = self.base / "late"
+        ready.touch()
+        late.touch()
+        initial = ready.stat().st_mtime_ns
+        late_initial = late.stat().st_mtime_ns
+        args = argparse.Namespace(
+            command=[
+                "sh",
+                "-c",
+                "setsid sh -c 'sleep 3; touch /worktree/state/late' & "
+                "touch /worktree/state/started; wait",
+            ],
+            _envelope_worktree=str(self.worktree),
+            _envelope_worktree_fd=self.descriptor,
+            _envelope_state_root=str(self.base),
+            _envelope_read_scope=[],
+            _envelope_write_scope=["state:started", "state:late"],
+            _envelope_git_metadata=True,
+            _envelope_branch="selected",
+            _envelope_expected_head=self.git("rev-parse", "selected").strip(),
+        )
+        command = sandboxed_envelope_command(args)
+        real_popen = subprocess.Popen
+        helper: subprocess.Popen[bytes] | None = None
+        head_lock = self.repo / ".git/worktrees/worktree/HEAD.lock"
+        ref_lock = self.repo / ".git/refs/heads/selected.lock"
+
+        def spawn(*popen_args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+            nonlocal helper
+            child = cast(
+                subprocess.Popen[bytes],
+                real_popen(*popen_args, **kwargs),  # type: ignore[call-overload]
+            )
+            if kwargs.get("start_new_session"):
+                helper = child
+                deadline = time.monotonic() + 20
+                while ready.stat().st_mtime_ns == initial and time.monotonic() < deadline:
+                    if child.poll() is not None:
+                        self.fail("publication helper exited before its sandbox started")
+                    time.sleep(0.05)
+                self.assertNotEqual(initial, ready.stat().st_mtime_ns)
+                self.assertTrue(head_lock.exists())
+                self.assertTrue(ref_lock.exists())
+                os.kill(os.getpid(), signal.SIGINT)
+            return child
+
+        with (
+            patch("tools.credential_handoff.subprocess.Popen", side_effect=spawn),
+            self.assertRaisesRegex(RuntimeError, "interrupted by signal"),
+        ):
+            credential_handoff.run_envelope_subprocess(command, 30, args)
+        self.assertIsNotNone(helper)
+        assert helper is not None
+        self.assertIsNotNone(helper.poll())
+        self.assertFalse(head_lock.exists())
+        self.assertFalse(ref_lock.exists())
+        time.sleep(4)
+        self.assertEqual(
+            late_initial, late.stat().st_mtime_ns, "sandbox descendant survived fence release"
+        )
 
     @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required")
     def test_projection_contains_selected_history_but_not_sibling_objects_or_config(self) -> None:
@@ -547,6 +671,7 @@ class LinkedProjectionTests(unittest.TestCase):
         prepare_checkpoint(args, {"branch": "selected", "checkpoint_commit": head}, self.worktree)
         self.assertEqual(head, args._envelope_expected_head)
 
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required")
     def test_sandboxed_projection_can_push_selected_branch(self) -> None:
         import argparse
 
@@ -586,6 +711,7 @@ class LinkedProjectionTests(unittest.TestCase):
             ),
         )
 
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required")
     def test_sandboxed_credential_descriptor_reaches_publication_command(self) -> None:
         import argparse
 
@@ -647,6 +773,7 @@ class LinkedProjectionTests(unittest.TestCase):
             if write_fd >= 0:
                 os.close(write_fd)
 
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required")
     def test_temporary_projection_removed_when_command_is_interrupted(self) -> None:
         import argparse
         import time

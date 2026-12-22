@@ -11,7 +11,9 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 from contextlib import suppress
+from types import FrameType
 
 if __package__:
     from . import linked_git_projection
@@ -44,32 +46,7 @@ def run_envelope_subprocess(
                 payload["specification"]["coordinator_pid"] = os.getpid()
                 scoped_command = list(command)
                 scoped_command[4] = json.dumps(payload)
-                process = subprocess.Popen(  # noqa: S603
-                    scoped_command,
-                    cwd=str(args._envelope_worktree),
-                    stdin=subprocess.DEVNULL,
-                    pass_fds=tuple(pass_fds),
-                    start_new_session=True,
-                )
-                previous_term = None
-                if threading.current_thread() is threading.main_thread():
-                    previous_term = signal.getsignal(signal.SIGTERM)
-
-                    def terminate(signum: int, _frame: object) -> None:
-                        raise SystemExit(128 + signum)
-
-                    signal.signal(signal.SIGTERM, terminate)
-                try:
-                    returncode = process.wait(timeout=timeout)
-                except BaseException:
-                    with suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
-                    raise
-                finally:
-                    if previous_term is not None:
-                        signal.signal(signal.SIGTERM, previous_term)
-                return subprocess.CompletedProcess(scoped_command, returncode)
+                return _run_linked_helper(scoped_command, timeout, args, tuple(pass_fds))
         return subprocess.run(  # noqa: S603
             command,
             cwd=str(args._envelope_worktree),
@@ -81,3 +58,61 @@ def run_envelope_subprocess(
     return subprocess.run(  # noqa: S603
         command, check=False, stdin=subprocess.DEVNULL, timeout=timeout
     )
+
+
+def _run_linked_helper(  # noqa: C901 -- signal ownership must surround the entire spawn.
+    command: list[str], timeout: float, args: argparse.Namespace, pass_fds: tuple[int, ...]
+) -> subprocess.CompletedProcess[bytes]:
+    """Own the helper before delivering a pending catchable interruption."""
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("linked publication must run on the coordinator main thread")
+    interrupted: int | None = None
+    process: subprocess.Popen[bytes] | None = None
+
+    def defer(signum: int, _frame: FrameType | None) -> None:
+        nonlocal interrupted
+        interrupted = signum
+
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+    original_timeout = timeout
+    completed = False
+    signal.signal(signal.SIGINT, defer)
+    try:
+        signal.signal(signal.SIGTERM, defer)
+        try:
+            deadline = time.monotonic() + timeout
+            process = subprocess.Popen(  # noqa: S603
+                command,
+                cwd=str(args._envelope_worktree),
+                stdin=subprocess.DEVNULL,
+                pass_fds=pass_fds,
+                start_new_session=True,
+            )
+            if interrupted is not None:
+                raise RuntimeError(f"linked publication interrupted by signal {interrupted}")
+            while True:
+                try:
+                    returncode = process.wait(timeout=max(0, min(deadline - time.monotonic(), 0.1)))
+                    break
+                except subprocess.TimeoutExpired:
+                    if interrupted is not None:
+                        raise RuntimeError(
+                            f"linked publication interrupted by signal {interrupted}"
+                        ) from None
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(command, original_timeout) from None
+            if interrupted is not None:
+                raise RuntimeError(f"linked publication interrupted by signal {interrupted}")
+            completed = True
+            return subprocess.CompletedProcess(command, returncode)
+        except BaseException:
+            if process is not None and not completed:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+            raise
+        finally:
+            signal.signal(signal.SIGTERM, previous_term)
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
