@@ -239,6 +239,9 @@ lockfiles and temporary directory belonging to that failed invocation before ret
 If the helper reports that child termination could not be confirmed, the coordinator deliberately
 retains both Git lockfiles and the private projection. Treat this as a recovery condition, not a
 successful command: inspect and stop any surviving helper or sandbox processes before removing them.
+An interrupted or timed-out linked publication also requires this recovery, even when the helper
+itself exited: detached sandbox descendants may not have finished shutting down. Its execution
+reservation remains unresolved until recovery establishes the outcome.
 
 For a task not yet bound to a worktree, create an independent clone as a direct child of the configured
 `projects_root`, check out the intended task branch and exact reviewed commit, claim the task, then

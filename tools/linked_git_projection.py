@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -56,26 +56,36 @@ def defer_termination() -> Iterator[None]:
     pending: int | None = None
     previous_int = signal.getsignal(signal.SIGINT)
     previous_term = signal.getsignal(signal.SIGTERM)
+    term_installed = False
 
     def defer(signum: int, _frame: FrameType | None) -> None:
         nonlocal pending
         pending = signum
 
+    failure: BaseException | None = None
     signal.signal(signal.SIGINT, defer)
     try:
         signal.signal(signal.SIGTERM, defer)
+        term_installed = True
+        yield
+    except BaseException as error:
+        failure = error
+    if not isinstance(failure, ReapUnconfirmedError):
         try:
-            yield
+            if term_installed:
+                signal.signal(signal.SIGTERM, previous_term)
         finally:
-            signal.signal(signal.SIGTERM, previous_term)
-    finally:
-        signal.signal(signal.SIGINT, previous_int)
+            signal.signal(signal.SIGINT, previous_int)
+    if failure is not None:
+        raise failure
     if pending is not None:
         raise SystemExit(128 + pending)
 
 
 @contextmanager
-def owned_child(command: list[str], **kwargs: Any) -> Iterator[subprocess.Popen[bytes]]:
+def owned_child(
+    command: list[str], *, unconfirmed_descendants: bool = False, **kwargs: Any
+) -> Iterator[subprocess.Popen[bytes]]:
     """Own a child before delivering pending termination; reap it before exit."""
     child: subprocess.Popen[bytes] | None = None
     try:
@@ -83,24 +93,24 @@ def owned_child(command: list[str], **kwargs: Any) -> Iterator[subprocess.Popen[
             child = subprocess.Popen(command, **kwargs)  # noqa: S603
         yield child
     finally:
-        if child is not None and child.poll() is None:
+        if child is not None:
             with defer_termination():
                 try:
-                    child.kill()
-                except ProcessLookupError:
-                    pass
-                except OSError as error:
-                    raise ReapUnconfirmedError(
-                        "cannot stop linked publication child; "
-                        "preserve locks and projection and inspect running processes"
-                    ) from error
-                try:
-                    child.wait(timeout=5)
+                    running = child.poll() is None
+                    if running:
+                        with suppress(ProcessLookupError):
+                            child.kill()
+                        child.wait(timeout=5)
                 except (OSError, subprocess.TimeoutExpired) as error:
                     raise ReapUnconfirmedError(
                         "linked publication child termination is unconfirmed; "
                         "preserve locks and projection and inspect running processes"
                     ) from error
+                if running and unconfirmed_descendants:
+                    raise ReapUnconfirmedError(
+                        "linked publication sandbox descendant termination is unconfirmed; "
+                        "preserve locks and projection and inspect running processes"
+                    )
 
 
 def _read_file(directory: int, name: str, limit: int = MAX_METADATA) -> bytes:

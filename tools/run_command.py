@@ -13,6 +13,11 @@ import sys
 import uuid
 from typing import Any
 
+if __package__:
+    from . import linked_git_projection
+else:  # pragma: no cover - direct handoffctl execution
+    import linked_git_projection  # type: ignore[import-not-found,no-redef]
+
 
 def cmd_run(runtime: Any, args: argparse.Namespace) -> int:  # noqa: C901
     """Execute one fenced command, then durably record its result and retry state."""
@@ -211,6 +216,8 @@ def cmd_run_fenced(  # noqa: C901
     except subprocess.TimeoutExpired:
         timed_out = True
         returncode = 124
+    except linked_git_projection.ReapUnconfirmedError:
+        raise
     except (RuntimeError, OSError) as error:
         if not getattr(args, "_envelope_linked_projection", False):
             raise

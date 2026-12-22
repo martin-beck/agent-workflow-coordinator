@@ -138,6 +138,11 @@ def _run_linked_helper(  # noqa: C901 -- signal ownership must surround the enti
                         "linked publication helper termination is unconfirmed; "
                         "preserve locks and projection and inspect running processes"
                     ) from error
+            if process is not None and not completed:
+                raise linked_git_projection.ReapUnconfirmedError(
+                    "linked publication interrupted; sandbox descendant termination "
+                    "is unconfirmed; preserve locks and projection and inspect running processes"
+                ) from None
             raise
         finally:
             signal.signal(signal.SIGTERM, previous_term)

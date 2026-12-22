@@ -313,9 +313,23 @@ class VendoredLinkedPublicationTests(unittest.TestCase):
                 text=True,
                 timeout=45,
             )
-            self.assertEqual(124, timed_out.returncode, timed_out.stdout + timed_out.stderr)
+            self.assertNotEqual(0, timed_out.returncode, timed_out.stdout + timed_out.stderr)
+            self.assertIn("termination is unconfirmed", timed_out.stderr)
             self.assertIn("started", timed_out.stdout.splitlines())
-            self.assertEqual([], list(base.glob(".handoff-git-parent-*")))
+            self.assertEqual(1, len(list(base.glob(".handoff-git-parent-*"))))
+            self.assertIn("execution_reservation", handoffctl.read_task(tasks / "AR-0001.md")[0])
+            self.assertTrue((product / ".git/worktrees/linked/HEAD.lock").exists())
+            self.assertTrue((product / ".git/refs/heads/selected.lock").exists())
+
+            # Fixture-only cleanup after observing that this invocation has stopped;
+            # production recovery additionally requires operator process inspection.
+            for path in base.glob(".handoff-git-parent-*"):
+                shutil.rmtree(path)
+            (product / ".git/worktrees/linked/HEAD.lock").unlink()
+            (product / ".git/refs/heads/selected.lock").unlink()
+            metadata, body = handoffctl.read_task(tasks / "AR-0001.md")
+            metadata.pop("execution_reservation")
+            handoffctl.write_task(tasks / "AR-0001.md", metadata, body)
 
             interrupted = subprocess.Popen(  # noqa: S603
                 [
@@ -357,7 +371,7 @@ class VendoredLinkedPublicationTests(unittest.TestCase):
                 interrupted.wait(timeout=10)
                 time.sleep(4)
                 self.assertFalse((linked / "source/orphan").exists())
-                self.assertEqual([], list(base.glob(".handoff-git-parent-*")))
+                self.assertEqual(1, len(list(base.glob(".handoff-git-parent-*"))))
                 self.assertTrue((product / ".git/worktrees/linked/HEAD.lock").exists())
                 self.assertTrue((product / ".git/refs/heads/selected.lock").exists())
                 self.assertEqual(-signal.SIGKILL, interrupted.returncode)

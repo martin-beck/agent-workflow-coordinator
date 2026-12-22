@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -320,9 +321,12 @@ class ExecutionSandboxTests(unittest.TestCase):
             finally:
                 os.close(descriptor)
 
-    def test_sandbox_helper_cleans_projection_and_terminates_failed_child(self) -> None:
+    def test_sandbox_helper_retains_projection_after_failed_child(self) -> None:
         from tools.execution_envelope import _run_sandbox_helper
 
+        old_int, old_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGINT, old_int)
+        self.addCleanup(signal.signal, signal.SIGTERM, old_term)
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / ".git").touch()
@@ -360,13 +364,14 @@ class ExecutionSandboxTests(unittest.TestCase):
                     patch(
                         "tools.linked_git_projection.subprocess.Popen", return_value=process
                     ) as popen,
-                    self.assertRaisesRegex(RuntimeError, "fixture failure"),
+                    self.assertRaises(SystemExit) as stopped,
                 ):
                     open_git.return_value = projection, root / ".git"
                     _run_sandbox_helper()
                 self.assertIn(read_fd, popen.call_args.kwargs["pass_fds"])
                 process.kill.assert_called_once()
-                projection.cleanup.assert_called_once()
+                self.assertEqual(125, stopped.exception.code)
+                projection.cleanup.assert_not_called()
             finally:
                 os.close(descriptor)
                 os.close(read_fd)
@@ -376,6 +381,9 @@ class ExecutionSandboxTests(unittest.TestCase):
         from tools.execution_envelope import _run_sandbox_helper
         from tools.linked_git_projection import REAP_UNCONFIRMED_EXIT
 
+        old_int, old_term = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGINT, old_int)
+        self.addCleanup(signal.signal, signal.SIGTERM, old_term)
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / ".git").touch()

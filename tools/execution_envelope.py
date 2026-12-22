@@ -1146,7 +1146,9 @@ def _run_sandbox_helper() -> None:  # noqa: C901 -- descriptor-bound sandbox set
         signal.signal(signal.SIGINT, terminate)
         credential_fd = specification.get("credential_fd")
         inherited = (*opened, credential_fd) if type(credential_fd) is int else tuple(opened)
-        with linked_git_projection.owned_child(command, pass_fds=inherited) as child:
+        with linked_git_projection.owned_child(
+            command, pass_fds=inherited, unconfirmed_descendants=True
+        ) as child:
             raise SystemExit(child.wait())
     except linked_git_projection.ReapUnconfirmedError as error:
         retain_projection = True
