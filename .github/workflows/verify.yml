@@ -96,6 +96,11 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --only-group quality
+      - name: Install sandbox test dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc --dev /dev -- /bin/true
       - name: Source license headers
         run: uv run python tools/check_source_headers.py
       - name: Format lint and type
