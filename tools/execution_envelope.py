@@ -1040,6 +1040,7 @@ def _run_sandbox_helper() -> None:  # noqa: C901 -- descriptor-bound sandbox set
     command = [str(item) for item in payload["command"]]
     specification = payload["specification"]
     coordinator_pid = specification.get("coordinator_pid")
+    completion_fd = specification.get("completion_fd")
     if coordinator_pid is not None:
         _bind_coordinator_lifetime(coordinator_pid)
     root = Path(specification["root"])
@@ -1155,6 +1156,7 @@ def _run_sandbox_helper() -> None:  # noqa: C901 -- descriptor-bound sandbox set
         print(str(error), file=sys.stderr)
         raise SystemExit(linked_git_projection.REAP_UNCONFIRMED_EXIT) from error
     finally:
+        cleanup_complete = False
         try:
             for fd in opened:
                 with suppress(OSError):
@@ -1164,9 +1166,13 @@ def _run_sandbox_helper() -> None:  # noqa: C901 -- descriptor-bound sandbox set
             if coordinator_pid is not None and not retain_projection:
                 with suppress(FileNotFoundError):
                     shutil.rmtree(specification["projection_parent"])
+            cleanup_complete = not retain_projection
         finally:
             signal.signal(signal.SIGINT, previous_int)
             signal.signal(signal.SIGTERM, previous_term)
+        if cleanup_complete and type(completion_fd) is int:
+            os.write(completion_fd, b"C")
+            os.close(completion_fd)
 
 
 def _bind_coordinator_lifetime(expected_pid: object) -> None:

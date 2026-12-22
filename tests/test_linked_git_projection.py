@@ -219,9 +219,14 @@ class OriginTests(unittest.TestCase):
                         self.assertEqual(2, child.wait.call_count)
                 child = unittest.mock.Mock(pid=1234)
                 child.wait.return_value = 0
+
+                def complete(*_args: object, **kwargs: object) -> object:
+                    os.write(cast(tuple[int, ...], kwargs["pass_fds"])[-1], b"C")
+                    return child
+
                 with (
                     patch("tools.linked_git_projection.publication_fence"),
-                    patch("tools.credential_handoff.subprocess.Popen", return_value=child),
+                    patch("tools.credential_handoff.subprocess.Popen", side_effect=complete),
                 ):
                     result = credential_handoff.run_envelope_subprocess(command, 1, args)
                 self.assertEqual(0, result.returncode)
@@ -647,6 +652,48 @@ class LinkedProjectionTests(unittest.TestCase):
         self.assertTrue((self.repo / ".git/worktrees/worktree/HEAD.lock").exists())
         self.assertTrue((self.repo / ".git/refs/heads/selected.lock").exists())
 
+    def test_missing_or_malformed_completion_acknowledgement_retains_fence(self) -> None:
+        from tools import credential_handoff, linked_git_projection
+
+        for acknowledgement in (b"", b"X", b"CC"):
+            with (
+                self.subTest(acknowledgement=acknowledgement),
+                TemporaryDirectory(dir=self.base) as temporary,
+            ):
+                parent = Path(temporary)
+                args = argparse.Namespace(
+                    _envelope_worktree_fd=self.descriptor,
+                    _envelope_worktree=str(self.worktree),
+                    _envelope_linked_projection=True,
+                    _envelope_branch="selected",
+                    _envelope_expected_head=self.git("rev-parse", "selected").strip(),
+                )
+                command = ["python", "-c", "pass", "root", json.dumps({"specification": {}})]
+
+                def helper(
+                    *_args: object,
+                    token: bytes = acknowledgement,
+                    argv: list[str] = command,
+                    **_kwargs: object,
+                ) -> subprocess.CompletedProcess[bytes]:
+                    descriptors = cast(tuple[int, ...], _args[-1])
+                    if token:
+                        os.write(descriptors[-1], token)
+                    return subprocess.CompletedProcess(argv, 0)
+
+                with (
+                    patch("tools.credential_handoff.tempfile.mkdtemp", return_value=str(parent)),
+                    patch("tools.credential_handoff._run_linked_helper", side_effect=helper),
+                    self.assertRaises(linked_git_projection.ReapUnconfirmedError),
+                ):
+                    credential_handoff.run_envelope_subprocess(command, 30, args)
+                head_lock = self.repo / ".git/worktrees/worktree/HEAD.lock"
+                ref_lock = self.repo / ".git/refs/heads/selected.lock"
+                self.assertTrue(head_lock.exists())
+                self.assertTrue(ref_lock.exists())
+                head_lock.unlink()
+                ref_lock.unlink()
+
     def test_command_runner_retains_reservation_and_fence_on_unconfirmed_reap(self) -> None:
         from types import SimpleNamespace
 
@@ -709,6 +756,144 @@ class LinkedProjectionTests(unittest.TestCase):
         self.assertTrue((parent / "projected-data").exists())
         self.assertTrue((self.repo / ".git/worktrees/worktree/HEAD.lock").exists())
         self.assertTrue((self.repo / ".git/refs/heads/selected.lock").exists())
+
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required")
+    def test_acknowledged_sandbox_result_releases_fence(self) -> None:
+        from tools import credential_handoff
+        from tools.execution_envelope import sandboxed_envelope_command
+
+        for code in (0, 7):
+            with self.subTest(code=code):
+                args = argparse.Namespace(
+                    command=["sh", "-c", f"exit {code}"],
+                    _envelope_worktree=str(self.worktree),
+                    _envelope_worktree_fd=self.descriptor,
+                    _envelope_state_root=str(self.base),
+                    _envelope_read_scope=[],
+                    _envelope_write_scope=["state:started"],
+                    _envelope_git_metadata=True,
+                    _envelope_linked_projection=True,
+                    _envelope_branch="selected",
+                    _envelope_expected_head=self.git("rev-parse", "selected").strip(),
+                )
+                (self.base / "started").touch()
+                result = credential_handoff.run_envelope_subprocess(
+                    sandboxed_envelope_command(args), 30, args
+                )
+                self.assertEqual(code, result.returncode)
+                self.assertFalse((self.repo / ".git/worktrees/worktree/HEAD.lock").exists())
+                self.assertFalse((self.repo / ".git/refs/heads/selected.lock").exists())
+
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required")
+    def test_helper_death_retains_reservation_during_projection_and_sandbox(self) -> None:
+        for phase in ("projection", "sandbox"):
+            with self.subTest(phase=phase):
+                self._assert_helper_death_retains_reservation(phase)
+
+    def _assert_helper_death_retains_reservation(self, phase: str) -> None:
+        from types import SimpleNamespace
+
+        from tools import credential_handoff, linked_git_projection, retry_circuit, run_command
+        from tools.execution_envelope import sandboxed_envelope_command
+
+        with TemporaryDirectory(dir=self.base) as temporary:
+            parent = Path(temporary)
+            ready = self.base / "started"
+            ready.touch()
+            initial = ready.stat().st_mtime_ns
+            args = argparse.Namespace(
+                task="AR-0001",
+                owner="worker",
+                command_class="git",
+                scope_path=[],
+                timeout_seconds=30,
+                command=["sh", "-c", "touch /worktree/state/started; sleep 30"],
+                _envelope_worktree_fd=self.descriptor,
+                _envelope_worktree=str(self.worktree),
+                _envelope_state_root=str(self.base),
+                _envelope_read_scope=[],
+                _envelope_write_scope=["state:started"],
+                _envelope_git_metadata=True,
+                _envelope_linked_projection=True,
+                _envelope_branch="selected",
+                _envelope_expected_head=self.git("rev-parse", "selected").strip(),
+            )
+            command = sandboxed_envelope_command(args)
+            if phase == "projection":
+                command[2] = (
+                    "import sys,time; sys.path.insert(0,sys.argv[1]); "
+                    "import tools.linked_git_projection as p; "
+                    "original=p.build_projection; "
+                    'exec("def pause(*a, **k):\\n original(*a, **k)\\n '
+                    "open(a[1] / 'projection-ready', 'w').close()\\n "
+                    'time.sleep(30)"); p.build_projection=pause; '
+                    "from tools.execution_envelope import _run_sandbox_helper; "
+                    "_run_sandbox_helper()"
+                )
+            state: dict[str, object] = {"task_revision": 1}
+            events: list[str] = []
+
+            def mutate(reservation: argparse.Namespace, kind: str, _policy: object) -> None:
+                events.append(kind)
+                state["execution_reservation"] = reservation.execution_id
+                state["task_revision"] = 2
+
+            runtime = SimpleNamespace(
+                ROOT=self.base,
+                retry_circuit=retry_circuit,
+                COMMAND_TIMEOUT_SECONDS=30,
+                _RUN_RUNTIME=object(),
+                al=SimpleNamespace(prepare=lambda *_args: None),
+                backend_selection=lambda: {"backend": "sqlite"},
+                require_active_owner=lambda *_args: object(),
+                run_envelope_timeout=lambda *_args: None,
+                require_policy_unchanged=lambda *_args: None,
+                sandboxed_envelope_command=lambda *_args: command,
+                locate=lambda *_args: (self.base, state, ""),
+                mutate=mutate,
+                _credential_handoff_runtime=credential_handoff,
+                append_command_result=lambda *_args: events.append("journal"),
+            )
+            runtime._cmd_run_fenced = lambda value: run_command.cmd_run_fenced(runtime, value)
+            real_popen = subprocess.Popen
+
+            def spawn(*popen_args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+                child = cast(subprocess.Popen[bytes], real_popen(*popen_args, **kwargs))  # type: ignore[call-overload]
+                if kwargs.get("start_new_session"):
+                    deadline = time.monotonic() + 20
+                    while time.monotonic() < deadline:
+                        started = (
+                            any(parent.glob("*/projection-ready"))
+                            if phase == "projection"
+                            else ready.stat().st_mtime_ns != initial
+                        )
+                        if started:
+                            break
+                        if child.poll() is not None:
+                            self.fail(f"helper exited during {phase} before test")
+                        time.sleep(0.05)
+                    else:
+                        child.kill()
+                        child.wait(timeout=5)
+                        self.fail(f"helper did not reach {phase}")
+                    child.kill()
+                return child
+
+            with (
+                patch("tools.credential_handoff.tempfile.mkdtemp", return_value=str(parent)),
+                patch("tools.credential_handoff.subprocess.Popen", side_effect=spawn),
+                self.assertRaises(linked_git_projection.ReapUnconfirmedError),
+            ):
+                run_command.cmd_run(runtime, args)
+            self.assertEqual(["execution-start"], events)
+            self.assertIn("execution_reservation", state)
+            self.assertTrue(any(parent.iterdir()))
+            head_lock = self.repo / ".git/worktrees/worktree/HEAD.lock"
+            ref_lock = self.repo / ".git/refs/heads/selected.lock"
+            self.assertTrue(head_lock.exists())
+            self.assertTrue(ref_lock.exists())
+            head_lock.unlink()
+            ref_lock.unlink()
 
     def test_unconfirmed_top_level_helper_reap_retains_fence(self) -> None:
         from tools import credential_handoff, linked_git_projection

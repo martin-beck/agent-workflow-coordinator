@@ -22,7 +22,7 @@ else:  # pragma: no cover - direct handoffctl execution
     import linked_git_projection  # type: ignore[import-not-found,no-redef]
 
 
-def run_envelope_subprocess(
+def run_envelope_subprocess(  # noqa: C901 -- fence ownership spans cleanup.
     command: list[str], timeout: float, args: argparse.Namespace
 ) -> subprocess.CompletedProcess[bytes]:
     """Launch a sandboxed command while preserving only explicitly admitted FDs."""
@@ -40,14 +40,29 @@ def run_envelope_subprocess(
                 args._envelope_expected_head,
             ):
                 temporary = tempfile.mkdtemp(prefix=".handoff-git-parent-")
+                completion_read = completion_write = -1
                 try:
+                    completion_read, completion_write = os.pipe()
                     payload = json.loads(command[4])
                     payload["specification"]["projection_parent"] = temporary
                     payload["specification"]["coordinator_pid"] = os.getpid()
+                    payload["specification"]["completion_fd"] = completion_write
                     scoped_command = list(command)
                     scoped_command[4] = json.dumps(payload)
-                    result = _run_linked_helper(scoped_command, timeout, args, tuple(pass_fds))
-                    if result.returncode == linked_git_projection.REAP_UNCONFIRMED_EXIT:
+                    result = _run_linked_helper(
+                        scoped_command, timeout, args, (*pass_fds, completion_write)
+                    )
+                    os.close(completion_write)
+                    completion_write = -1
+                    os.set_blocking(completion_read, False)
+                    try:
+                        acknowledged = os.read(completion_read, 2) == b"C"
+                    except BlockingIOError:
+                        acknowledged = False
+                    if (
+                        not acknowledged
+                        or result.returncode == linked_git_projection.REAP_UNCONFIRMED_EXIT
+                    ):
                         raise linked_git_projection.ReapUnconfirmedError(
                             "linked publication child termination is unconfirmed; "
                             "preserve locks and projection and inspect running processes"
@@ -58,6 +73,11 @@ def run_envelope_subprocess(
                     with suppress(FileNotFoundError):
                         shutil.rmtree(temporary)
                     raise
+                finally:
+                    if completion_read >= 0:
+                        os.close(completion_read)
+                    if completion_write >= 0:
+                        os.close(completion_write)
                 with suppress(FileNotFoundError):
                     shutil.rmtree(temporary)
                 return result
