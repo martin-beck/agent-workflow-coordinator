@@ -111,13 +111,13 @@ additionally require runtime configuration. The privacy-safe task/owner/argv-dig
 backend's `.runtime/command-results.jsonl` immediately after execution and before any fallible task,
 Git, GitHub or reconciliation work. The task update is committed before live reconciliation. The
 recorded digest covers argv, not output or environment. An unbound run then atomically resolves its
-exact live retry reservation and records a bounded completion receipt and autonomy accounting.
-Unbound command-result records include the reservation ID; in SQLite it is stored in
+exact live retry slot and records a bounded completion receipt and autonomy accounting.
+Unbound command-result records include the slot ID; in SQLite it is stored in
 `command_result_reservations` joined to `command_results` by result sequence. This distinguishes
 simultaneous executions with identical argv. The journal and task receipt are separate durable
 transactions; after interruption, a journal entry without a receipt needs operator reconciliation,
 not repetition of the external command. Other task revisions do not invalidate that receipt;
-an expired owner claim or reservation does. The
+an expired owner claim or slot does. The
 receipt history retains the most recent 64 completions, so idempotent retry is bounded to that
 history. If a completion or later projection fails, inspect the journal and task receipt before any
 recovery; never rerun the external command just to retry its bookkeeping.
