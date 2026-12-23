@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.25 - 2026-12-23
+
+- Record concurrent unbound command completions atomically against their own
+  reservations, and fence journal operations across authority migration.
+- Recover an exact prepared execution fence before dispatch using owner,
+  revision and execution identity, while keeping ambiguous dispatches fenced.
+- Expired owner leases require the documented stricter abandonment procedure;
+  mixed coordinator versions during active executions remain unsupported.
+
 ## 0.7.24 - 2026-12-22
 
 - Project only the selected linked-worktree Git metadata for publication and
