@@ -167,7 +167,9 @@ Supply both `--branch` and `--worktree-key` to replace it with a registered
 worktree or an independent clone of the configured product on that exact branch.
 Independent clones must have the same origin host and repository as the configured
 product checkout, and their current commit must descend from the durable task
-checkpoint commit present in the product checkout. Git replacement objects are
+checkpoint commit present in the product checkout. A linked worktree of an independent
+clone must also be registered in that clone with matching Git metadata and backlinks.
+Git replacement objects are
 ignored during the ancestry check. Without a checkpoint, clear the binding and
 use the normal claim and bind workflow. The command checks the exact old identity,
 rejects active identity conflicts and live retry claims, and retains the old

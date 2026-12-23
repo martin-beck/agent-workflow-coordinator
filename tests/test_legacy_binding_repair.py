@@ -626,6 +626,94 @@ class CompleteBindingRecoveryTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "state-only checkpoint"):
                     h.cmd_checkpoint(checkpoint)
 
+    def test_independent_clone_linked_worktree_checkpoint_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            product = root / "product"
+            product.mkdir()
+
+            def git(directory: Path, *args: str) -> str:
+                return subprocess.run(  # noqa: S603
+                    ["/usr/bin/git", "-C", str(directory), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            git(product, "init", "-q")
+            git(
+                product,
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "fixture",
+            )
+            anchor = git(product, "rev-parse", "HEAD")
+            git(root, "clone", "-q", str(product), "clone")
+            clone, linked = root / "clone", root / "linked"
+            git(product, "remote", "add", "origin", "https://github.com/owner/product.git")
+            git(clone, "remote", "set-url", "origin", "https://github.com/owner/product.git")
+            git(clone, "worktree", "add", "-qb", "feature/linked", str(linked))
+            args = argparse.Namespace(branch="feature/linked", worktree_key="linked")
+            meta = {**self.meta, "product_history_anchor": anchor, "checkpoint_commit": anchor}
+            with (
+                patch.object(
+                    h,
+                    "config",
+                    return_value={"projects_root": str(root), "product_worktree": "product"},
+                ),
+                patch.object(
+                    h, "project_binding", return_value={"product_repository": "owner/product"}
+                ),
+            ):
+                recovery.require_product_worktree(h, args, meta)
+                checkpoint = argparse.Namespace(task="AR-0001", owner="worker", expected_revision=4)
+                bound = {**meta, "worktree_key": "linked", "branch": "feature/linked"}
+                with (
+                    patch.object(h, "invocation_worktree", return_value=None),
+                    patch.object(h, "locate", return_value=(root / "task", bound, "")),
+                    patch.object(h, "mutate"),
+                ):
+                    h.cmd_checkpoint(checkpoint)
+                self.assertEqual(anchor, checkpoint.source_commit)
+                with self.assertRaisesRegex(RuntimeError, "branch"):
+                    recovery.require_product_worktree(
+                        h, argparse.Namespace(branch="wrong", worktree_key="linked"), meta
+                    )
+                git(clone, "remote", "set-url", "origin", "https://github.com/owner/other.git")
+                with self.assertRaisesRegex(RuntimeError, "configured product origin"):
+                    recovery.require_product_worktree(h, args, meta)
+                git(clone, "remote", "set-url", "origin", "https://github.com/owner/product.git")
+                git(
+                    product,
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "later",
+                )
+                later = git(product, "rev-parse", "HEAD")
+                with self.assertRaisesRegex(RuntimeError, "descend from"):
+                    recovery.require_product_worktree(
+                        h, args, {**meta, "product_history_anchor": later}
+                    )
+                with self.assertRaisesRegex(RuntimeError, "latest task checkpoint"):
+                    recovery.require_product_worktree(h, args, {**meta, "checkpoint_commit": later})
+                backlink = clone / ".git" / "worktrees" / "linked" / "gitdir"
+                original = backlink.read_text()
+                backlink.write_text(str(root / "wrong" / ".git") + "\n")
+                with self.assertRaises(RuntimeError):
+                    recovery.require_product_worktree(h, args, meta)
+                backlink.write_text(original)
+                recovery.require_product_worktree(h, args, meta)
+
     def test_replacement_accepts_only_independent_clone_of_configured_product(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
