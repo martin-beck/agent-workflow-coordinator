@@ -119,7 +119,7 @@
       "tools/authority_neutral_commit_dispatch.py": "21dcc92e197ff11d95078aca5d3021fd6486572208e16ccc0b3d375cc14c8572",
       "tools/generate_upgrade_contract.py": "5f82ea63312bc9786c55202c3c9ecf046a887191d997eb44ae6bf8aeebdb1b51",
       "tools/git_authority_mutation.py": "e93f4d0efaa614de0ead2d1a1a567572c864e7f3b804cd296ed9f1b0aa4d6949",
-      "tools/handoffctl.py": "52e845113e8d31a994e9f0bf5e6f8097c1389eb246d57ff2dbee1f74bd102a00",
+      "tools/handoffctl.py": "3080ad7374a2456ba4fdb093c80f704ee5abc682d745e1e3a6291d6fcbf18dd3",
       "tools/lock_domain_correspondence.py": "f028f34edea704701040d59d7e8a00d57d7acde8582eebb7d20bcbe8054905b9",
       "tools/lock_domain_scope.py": "9b345ac16aec9d4afc995bc367dc865c41607839b67cf58e3a3b2174d686c3c4",
       "tools/mutation_admission.py": "f15c49fd79d5a324c5c2ad3e80a3a8dd4b87b2273f1dbab284eae3a6602cfbe4",
