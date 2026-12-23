@@ -137,6 +137,59 @@ def require_registered_worktree(runtime: Any, product: Path, target: Path, check
         raise RuntimeError("registered product worktree Git metadata does not match product")
 
 
+def require_independent_clone_link(
+    runtime: Any, target: Path, checkout: Path, common: Path
+) -> Path:
+    """Validate the parent clone and its explicit registration of this linked checkout."""
+    clone = common.parent
+    if common.name != ".git" or not common.is_dir() or common.is_symlink():
+        raise RuntimeError("replacement must be a configured product worktree or clone")
+    root = git(runtime, clone, "rev-parse", "--show-toplevel", check=False)
+    clone_common = git(runtime, clone, "rev-parse", "--git-common-dir", check=False)
+    clone_common_path = Path(clone_common.stdout.strip())
+    if not clone_common_path.is_absolute():
+        clone_common_path = clone / clone_common_path
+    if (
+        root.returncode
+        or Path(root.stdout.strip()).resolve() != clone.resolve()
+        or clone_common.returncode
+        or clone_common_path.resolve() != common.resolve()
+    ):
+        raise RuntimeError("replacement must be a configured product worktree or clone")
+    listing = git(runtime, clone, "worktree", "list", "--porcelain")
+    matches = [
+        path
+        for path, _head, _branch in runtime.parse_worktree_listing(listing.stdout)
+        if path.resolve() == target.resolve()
+    ]
+    if len(matches) != 1:
+        raise RuntimeError("replacement linked worktree is not registered to its clone")
+    require_registered_worktree(runtime, clone, target, checkout)
+    return clone
+
+
+def independent_clone(runtime: Any, target: Path, descriptor: Path) -> Path:
+    dot_git = descriptor / ".git"
+    root = git(runtime, descriptor, "rev-parse", "--show-toplevel", check=False)
+    common = git(runtime, descriptor, "rev-parse", "--git-common-dir", check=False)
+    common_path = Path(common.stdout.strip())
+    if not common_path.is_absolute():
+        common_path = descriptor / common_path
+    if (
+        root.returncode != 0
+        or Path(root.stdout.strip()).resolve() != target.resolve()
+        or common.returncode != 0
+    ):
+        raise RuntimeError("replacement must be a configured product worktree or clone")
+    if dot_git.is_dir() and not dot_git.is_symlink():
+        if common_path.resolve() != dot_git.resolve():
+            raise RuntimeError("replacement must be a configured product worktree or clone")
+        return descriptor
+    if dot_git.is_file() and not dot_git.is_symlink():
+        return require_independent_clone_link(runtime, target, descriptor, common_path.resolve())
+    raise RuntimeError("replacement must be a configured product worktree or clone")
+
+
 def apply_checkpoint_binding(args: Any, meta: dict[str, Any]) -> None:
     binding = getattr(args, "checkpoint_binding", None)
     if binding is not None and binding != (meta.get("worktree_key"), meta.get("branch")):
@@ -267,24 +320,10 @@ def require_product_worktree(
                 raise RuntimeError("replacement product worktree is not on the requested branch")
             require_registered_worktree(runtime, product, target, descriptor)
         else:
-            dot_git = descriptor / ".git"
-            root = git(runtime, descriptor, "rev-parse", "--show-toplevel", check=False)
-            common = git(runtime, descriptor, "rev-parse", "--git-common-dir", check=False)
-            common_path = Path(common.stdout.strip())
-            if not common_path.is_absolute():
-                common_path = descriptor / common_path
-            if (
-                not dot_git.is_dir()
-                or dot_git.is_symlink()
-                or root.returncode != 0
-                or Path(root.stdout.strip()).resolve() != target.resolve()
-                or common.returncode != 0
-                or common_path.resolve() != dot_git.resolve()
-            ):
-                raise RuntimeError("replacement must be a configured product worktree or clone")
+            clone = independent_clone(runtime, target, descriptor)
             try:
                 configured = remote_identity(runtime, product)
-                replacement = remote_identity(runtime, descriptor)
+                replacement = remote_identity(runtime, clone)
             except (RuntimeError, ValueError) as error:
                 raise RuntimeError(
                     "replacement clone does not match the configured product origin"
