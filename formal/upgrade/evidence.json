@@ -107,7 +107,7 @@
       "tests/test_sqlite_authority_mutation.py": "7994f4167471b5c55e2af9707e7b3a7baa27ff5cee1a552c7cd2e756601262f1",
       "tests/test_sqlite_backup.py": "6e060c3f8b119c66cfc6b42842b888cd4dc0b8357d4b25dca436fc172173f307",
       "tests/test_sqlite_mutation_barrier.py": "56736d961b9636a105f026c516d0408668dbf851204ec6c148a162b5d5d7e19b",
-      "tests/test_sqlite_storage.py": "e7b67b0b648e6f6744461c2d3532b47aac9206ec9d28d2d0f661b4835a73c362",
+      "tests/test_sqlite_storage.py": "eef8c09752c2ab6ce8046aad836e5228240ea4c8dc166a9023bfed403e4e697e",
       "tests/test_sqlite_wal_lifecycle.py": "2639f4e62ce690051d940f36cd05c9cdbad4b854007bfd1aa8eaad221079fd4c",
       "tests/test_upgrade_admission.py": "e6d763f323e0ed5b98c07d9a1cb409899d1d53d176facd2c500174e367f457f7",
       "tests/test_upgrade_binding.py": "4bc6406109ba211ec6600b5d2f63e44e0590c58329719bb8d0f11c43a3a0c69e",

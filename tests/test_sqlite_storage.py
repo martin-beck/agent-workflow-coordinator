@@ -835,6 +835,73 @@ class SQLiteStorageTest(unittest.TestCase):
             [3, 2], [meta["task_revision"] for _path, meta, _body in backend.load_tasks()]
         )
 
+    def test_checkpoint_waits_for_sqlite_to_git_retirement(self) -> None:
+        import threading
+
+        self.configure_core(backend="sqlite")
+        first = task("AR-0001")
+        backend = self.create([first])
+        reached_snapshot = threading.Event()
+        release_snapshot = threading.Event()
+        writer_started = threading.Event()
+        failures: list[BaseException] = []
+        original = backend._load
+
+        def delayed_load(connection: Any) -> Any:
+            tasks = original(connection)
+            reached_snapshot.set()
+            if not release_snapshot.wait(15):
+                raise RuntimeError("test timed out waiting for migration")
+            return tasks
+
+        def migrate() -> None:
+            try:
+                backend.retire(lambda _tasks: None, lambda: None)
+            except BaseException as error:
+                failures.append(error)
+
+        def checkpoint() -> None:
+            writer_started.set()
+            try:
+                backend.mutate(
+                    "AR-0001",
+                    1,
+                    "update",
+                    "2026-09-08T00:00:00+00:00",
+                    lambda _meta, tasks: ("ok", tasks[0][2]),
+                    checkpoint_factory=lambda meta: CORE.build_checkpoint(
+                        meta, first[2], "a" * 40, "2026-09-08T00:00:00+00:00"
+                    ),
+                )
+            except BaseException as error:
+                failures.append(error)
+
+        with patch.object(backend, "_load", side_effect=delayed_load):
+            migration = threading.Thread(target=migrate)
+            writer = threading.Thread(target=checkpoint)
+            migration.start()
+            try:
+                self.assertTrue(reached_snapshot.wait(15))
+                writer.start()
+                self.assertTrue(writer_started.wait(15))
+                writer.join(timeout=0.2)
+                self.assertTrue(writer.is_alive())
+            finally:
+                release_snapshot.set()
+                migration.join(timeout=20)
+                if writer.ident is not None:
+                    writer.join(timeout=20)
+        self.assertFalse(migration.is_alive())
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(1, len(failures))
+        self.assertIn("SQLITE_BACKEND_INACTIVE", str(failures[0]))
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT name FROM sqlite_schema WHERE name='checkpoint_records'"
+                ).fetchone()
+            )
+
     def test_existing_large_history_is_not_migrated_lossily(self) -> None:
         self.configure_core(backend="sqlite")
         path, meta, _ = task("AR-0001")
