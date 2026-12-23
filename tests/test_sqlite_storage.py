@@ -688,6 +688,220 @@ class SQLiteStorageTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "description or metadata"):
             sqlite_task_projection({}, "x" * 200001)
 
+    def test_large_checkpoint_projection_preserves_sqlite_authority_and_blocks_git(self) -> None:
+        from tools.private_history import CHECKPOINT_PROJECTION_MARKER
+
+        self.configure_core(backend="sqlite")
+        path, meta, body = task("AR-0001")
+        backend = self.create([(path, meta, body)])
+        at = "2026-09-08T00:00:00+00:00"
+        writer = CORE.mutating_sqlite_backend()
+        for revision in range(1, 5):
+
+            def checkpoint(updated: dict[str, Any]) -> dict[str, Any]:
+                state = dict(updated, next_action="unicode-ä" * 6000)
+                return cast(dict[str, Any], CORE.build_checkpoint(state, body, "a" * 40, at))
+
+            writer.mutate(
+                "AR-0001",
+                revision,
+                "update",
+                at,
+                lambda _meta, tasks: ("ok", CORE._transition_note(tasks[0][2], "ok", at)),
+                checkpoint_factory=checkpoint,
+            )
+        authority = backend.load_checkpoint_records()
+        self.assertEqual(4, len(authority))
+        raw = "".join(
+            json.dumps(item, sort_keys=True, separators=(",", ":")) + "\n" for item in authority
+        )
+        checkpoint_path = self.root / "checkpoints/AR-0001.jsonl"
+        checkpoint_path.parent.mkdir(exist_ok=True)
+        checkpoint_path.write_text(raw)
+        self.assertGreater(len(raw.encode()), 200000)
+        CORE.export_sqlite_projections()
+        projection = checkpoint_path.read_text()
+        self.assertTrue(projection.startswith(CHECKPOINT_PROJECTION_MARKER))
+        self.assertLessEqual(len(projection.encode()), 200000)
+        self.assertEqual(authority, backend.load_checkpoint_records())
+        with self.assertRaisesRegex(RuntimeError, "migration would lose checkpoint history"):
+            CORE.cmd_migrate(argparse.Namespace(to="git"))
+        self.assertEqual("sqlite", CORE.backend_selection()["backend"])
+        self.assertEqual(authority, backend.load_checkpoint_records())
+        CORE.mutate(argparse.Namespace(task="AR-0001", owner="worker", lease_minutes=10), "claim")
+        self.assertEqual(authority, backend.load_checkpoint_records())
+        backup = self.root / "checkpoint-backup.sqlite3"
+        with (
+            closing(sqlite3.connect(self.database)) as source,
+            closing(sqlite3.connect(backup)) as target,
+        ):
+            source.backup(target)
+        copied = CORE.SQLiteBackend(backup, backend.binding, self.tasks)
+        self.assertEqual(authority, copied.load_checkpoint_records())
+
+    def test_single_oversized_checkpoint_projection_is_marked(self) -> None:
+        from tools.private_history import CHECKPOINT_PROJECTION_MARKER
+
+        self.configure_core(backend="sqlite")
+        path, meta, body = task("AR-0001")
+        backend = self.create([(path, meta, body)])
+        at = "2026-09-08T00:00:00+00:00"
+
+        def checkpoint(updated: dict[str, Any]) -> dict[str, Any]:
+            state = dict(updated, next_action="x" * 210000)
+            return cast(dict[str, Any], CORE.build_checkpoint(state, body, "a" * 40, at))
+
+        CORE.mutating_sqlite_backend().mutate(
+            "AR-0001",
+            1,
+            "update",
+            at,
+            lambda _meta, tasks: ("ok", CORE._transition_note(tasks[0][2], "ok", at)),
+            checkpoint_factory=checkpoint,
+        )
+        CORE.export_sqlite_projections()
+        self.assertEqual(
+            CHECKPOINT_PROJECTION_MARKER,
+            (self.root / "checkpoints/AR-0001.jsonl").read_text(),
+        )
+        self.assertEqual(1, len(backend.load_checkpoint_records()))
+
+    def test_omitted_checkpoint_still_checked_for_privacy(self) -> None:
+        self.configure_core(backend="sqlite")
+        path, meta, body = task("AR-0001")
+        backend = self.create([(path, meta, body)])
+        at = "2026-09-08T00:00:00+00:00"
+
+        def checkpoint(updated: dict[str, Any]) -> dict[str, Any]:
+            state = dict(
+                updated, next_action="x" * 210000 + "/" + "/".join(("home", "person", "private"))
+            )
+            return cast(dict[str, Any], CORE.build_checkpoint(state, body, "a" * 40, at))
+
+        with self.assertRaisesRegex(RuntimeError, "home|private"):
+            CORE.mutating_sqlite_backend().mutate(
+                "AR-0001",
+                1,
+                "update",
+                at,
+                lambda _meta, tasks: ("ok", CORE._transition_note(tasks[0][2], "ok", at)),
+                checkpoint_factory=checkpoint,
+            )
+        self.assertEqual([], backend.load_checkpoint_records())
+        self.assertEqual(1, backend.load_tasks()[0][1]["task_revision"])
+
+    def test_concurrent_unrelated_mutations_with_large_checkpoint_projection(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.configure_core(backend="sqlite")
+        first = task("AR-0001")
+        second = task("AR-0002")
+        backend = self.create([first, second])
+        at = "2026-09-08T00:00:00+00:00"
+
+        def checkpoint(updated: dict[str, Any]) -> dict[str, Any]:
+            state = dict(updated, next_action="x" * 210000)
+            return cast(dict[str, Any], CORE.build_checkpoint(state, first[2], "a" * 40, at))
+
+        writer = CORE.mutating_sqlite_backend()
+        writer.mutate(
+            "AR-0001",
+            1,
+            "update",
+            at,
+            lambda _meta, tasks: ("ok", CORE._transition_note(tasks[0][2], "ok", at)),
+            checkpoint_factory=checkpoint,
+        )
+
+        def update(item: tuple[str, int]) -> None:
+            task_id, revision = item
+            writer.mutate(
+                task_id,
+                revision,
+                "update",
+                at,
+                lambda _meta, tasks: (
+                    "ok",
+                    CORE._transition_note(
+                        next(body for _path, meta, body in tasks if meta["id"] == task_id), "ok", at
+                    ),
+                ),
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(update, [("AR-0001", 2), ("AR-0002", 1)]))
+        self.assertEqual(1, len(backend.load_checkpoint_records()))
+        self.assertEqual(
+            [3, 2], [meta["task_revision"] for _path, meta, _body in backend.load_tasks()]
+        )
+
+    def test_checkpoint_waits_for_sqlite_to_git_retirement(self) -> None:
+        import threading
+
+        self.configure_core(backend="sqlite")
+        first = task("AR-0001")
+        backend = self.create([first])
+        reached_snapshot = threading.Event()
+        release_snapshot = threading.Event()
+        writer_started = threading.Event()
+        failures: list[BaseException] = []
+        original = backend._load
+
+        def delayed_load(connection: Any) -> Any:
+            tasks = original(connection)
+            reached_snapshot.set()
+            if not release_snapshot.wait(15):
+                raise RuntimeError("test timed out waiting for migration")
+            return tasks
+
+        def migrate() -> None:
+            try:
+                backend.retire(lambda _tasks: None, lambda: None)
+            except BaseException as error:
+                failures.append(error)
+
+        def checkpoint() -> None:
+            writer_started.set()
+            try:
+                backend.mutate(
+                    "AR-0001",
+                    1,
+                    "update",
+                    "2026-09-08T00:00:00+00:00",
+                    lambda _meta, tasks: ("ok", tasks[0][2]),
+                    checkpoint_factory=lambda meta: CORE.build_checkpoint(
+                        meta, first[2], "a" * 40, "2026-09-08T00:00:00+00:00"
+                    ),
+                )
+            except BaseException as error:
+                failures.append(error)
+
+        with patch.object(backend, "_load", side_effect=delayed_load):
+            migration = threading.Thread(target=migrate)
+            writer = threading.Thread(target=checkpoint)
+            migration.start()
+            try:
+                self.assertTrue(reached_snapshot.wait(15))
+                writer.start()
+                self.assertTrue(writer_started.wait(15))
+                writer.join(timeout=0.2)
+                self.assertTrue(writer.is_alive())
+            finally:
+                release_snapshot.set()
+                migration.join(timeout=20)
+                if writer.ident is not None:
+                    writer.join(timeout=20)
+        self.assertFalse(migration.is_alive())
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(1, len(failures))
+        self.assertIn("SQLITE_BACKEND_INACTIVE", str(failures[0]))
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT name FROM sqlite_schema WHERE name='checkpoint_records'"
+                ).fetchone()
+            )
+
     def test_existing_large_history_is_not_migrated_lossily(self) -> None:
         self.configure_core(backend="sqlite")
         path, meta, _ = task("AR-0001")
