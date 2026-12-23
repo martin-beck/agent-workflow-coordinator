@@ -202,6 +202,32 @@ def execution_reservation_worker(
         outcomes.put(("accepted", execution_id))
 
 
+def predispatch_race_worker(start: Any, outcomes: Any, kind: str) -> None:
+    """Compete across processes for an exact prepared reservation."""
+    args = argparse.Namespace(
+        task="AR-0001", owner="worker-a", expected_revision=2, execution_id="a" * 32
+    )
+    start.wait(5)
+    try:
+        if kind == "execution-dispatch":
+            with CORE.task_execution_locked(args.task, exclusive=True):
+                CORE.mutate(args, kind)
+        else:
+            CORE.mutate(args, kind)
+    except RuntimeError as error:
+        outcomes.put((kind, "rejected", str(error)))
+    else:
+        outcomes.put((kind, "accepted", ""))
+
+
+def predispatch_crash_after_commit(args: Any, kind: str) -> None:
+    def die(*_args: object, **_kwargs: object) -> None:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    with patch.object(CORE, "export_sqlite_projections", side_effect=die):
+        CORE.mutate(args, kind)
+
+
 def sqlite_unblock_worker(start: Any, outcomes: Any) -> None:
     """Race the supported external unblock against one SQLite authority."""
     start.wait(5)
@@ -1927,8 +1953,8 @@ class SQLiteStorageTest(unittest.TestCase):
         self.assertNotIn("execution_reservation", completed)
         # Bound runs record the reservation-bound completion receipt before
         # clearing the reservation, so the terminal lifecycle consumes three
-        # revisions after the binding mutation.
-        self.assertEqual(5, completed["task_revision"])
+        # revisions after the binding mutation, including dispatch authorization.
+        self.assertEqual(6, completed["task_revision"])
 
         def inject_unprojectable_task() -> None:
             connection = sqlite3.connect(self.database)
@@ -2124,6 +2150,172 @@ class SQLiteStorageTest(unittest.TestCase):
         reserved = backend.load_tasks()[0][1]
         self.assertEqual(3, reserved["task_revision"])
         self.assertIn(reserved["execution_reservation"]["execution_id"], {"1" * 32, "2" * 32})
+
+    def predispatch_fixture(self) -> tuple[SQLiteBackend, argparse.Namespace]:
+        active = task("AR-0001", status="in_progress")
+        active[1].update(
+            owner="worker-a", claim_expires="2099-01-01T00:00:00+00:00", **bound_envelope()
+        )
+        backend = self.create([active, task("AR-0002")])
+        self.configure_core(backend="sqlite")
+        args = argparse.Namespace(
+            task="AR-0001",
+            owner="worker-a",
+            expected_revision=1,
+            execution_id="a" * 32,
+            execution_expires_at="2099-01-01T00:00:00+00:00",
+            command_class="test",
+            scope_digest="sha256:" + "b" * 64,
+            argv_digest="c" * 64,
+        )
+        return backend, args
+
+    def test_committed_start_export_failure_recovers_exact_prepared_reservation(self) -> None:
+        backend, start = self.predispatch_fixture()
+        with (
+            patch.object(CORE, "export_sqlite_projections", side_effect=OSError("injected")),
+            self.assertRaisesRegex(CORE.StorageCommittedError, "SQLITE_COMMITTED_EXPORT_FAILED"),
+        ):
+            CORE.mutate(start, "execution-start")
+        prepared = backend.load_tasks()[0][1]
+        self.assertEqual("prepared", prepared["execution_reservation"]["phase"])
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.execute(
+                "UPDATE tasks SET body=? WHERE id=?", ("# " + "x" * 200001, "AR-0002")
+            )
+            connection.commit()
+        recovery = argparse.Namespace(
+            task="AR-0001", owner="worker-a", expected_revision=2, execution_id="a" * 32
+        )
+        with self.assertRaisesRegex(CORE.StorageCommittedError, "SQLITE_COMMITTED_EXPORT_FAILED"):
+            CORE.mutate(recovery, "recover-pre-dispatch")
+        recovered = SQLiteBackend(self.database, BINDING, self.tasks).load_tasks()[0][1]
+        self.assertNotIn("execution_reservation", recovered)
+        self.assertEqual("a" * 32, recovered["execution_abandonments"][0]["execution_id"])
+        self.assertEqual("worker-a", recovered["owner"])
+        with self.assertRaisesRegex(RuntimeError, "stale revision"):
+            CORE.mutate(recovery, "recover-pre-dispatch")
+
+    def test_dispatch_and_recovery_race_has_one_authority_winner(self) -> None:
+        backend, start = self.predispatch_fixture()
+        CORE.mutate(start, "execution-start")
+        context = multiprocessing.get_context("fork")
+        go, outcomes = context.Event(), context.Queue()
+        processes = [
+            context.Process(target=predispatch_race_worker, args=(go, outcomes, kind))
+            for kind in ("execution-dispatch", "recover-pre-dispatch")
+        ]
+        for process in processes:
+            process.start()
+        go.set()
+        results = [outcomes.get(timeout=15) for _ in processes]
+        for process in processes:
+            process.join(15)
+            self.assertEqual(0, process.exitcode)
+        self.assertEqual(1, sum(result[1] == "accepted" for result in results), results)
+        current = backend.load_tasks()[0][1]
+        if "execution_reservation" in current:
+            self.assertEqual("dispatch-authorized", current["execution_reservation"]["phase"])
+            self.assertNotIn("execution_abandonments", current)
+        else:
+            self.assertEqual("a" * 32, current["execution_abandonments"][0]["execution_id"])
+
+    def test_pre_dispatch_rejects_stale_owner_revision_identity_and_legacy(self) -> None:
+        backend, start = self.predispatch_fixture()
+        CORE.mutate(start, "execution-start")
+        values = {
+            "task": "AR-0001",
+            "owner": "worker-a",
+            "expected_revision": 2,
+            "execution_id": "a" * 32,
+        }
+        for changes, message in (
+            ({"owner": "other"}, "owned by"),
+            ({"expected_revision": 1}, "stale revision"),
+            ({"execution_id": "b" * 32}, "identity does not match"),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, message):
+                CORE.mutate(argparse.Namespace(**(values | changes)), "recover-pre-dispatch")
+        with CORE.task_execution_locked("AR-0001", exclusive=True):
+            CORE.mutate(argparse.Namespace(**values), "execution-dispatch")
+        values["expected_revision"] = 3
+        with self.assertRaisesRegex(RuntimeError, "requires proof"):
+            CORE.mutate(argparse.Namespace(**values), "recover-pre-dispatch")
+        self.assertEqual(
+            "dispatch-authorized", backend.load_tasks()[0][1]["execution_reservation"]["phase"]
+        )
+
+    def test_pre_dispatch_rejects_legacy_expired_claim_and_matching_result(self) -> None:
+        backend, start = self.predispatch_fixture()
+        CORE.mutate(start, "execution-start")
+        original = backend.load_tasks()[0][1]
+        args = argparse.Namespace(
+            task="AR-0001", owner="worker-a", expected_revision=2, execution_id="a" * 32
+        )
+        for variant in ("legacy", "expired", "result", "conflicting-result"):
+            meta = json.loads(json.dumps(original))
+            if variant == "legacy":
+                del meta["execution_reservation"]["phase"]
+            elif variant == "expired":
+                meta["claim_expires"] = "2000-01-01T00:00:00+00:00"
+            else:
+                reservation = meta["execution_reservation"]
+                meta["execution_result"] = {
+                    "execution_id": reservation["execution_id"],
+                    "owner": reservation["owner"],
+                    "envelope_digest": reservation["envelope_digest"],
+                    "argv_digest": reservation["argv_digest"],
+                    "classification": "EXIT",
+                    "returncode": 0,
+                    "recorded_at": "2026-01-01T00:00:00+00:00",
+                }
+                if variant == "conflicting-result":
+                    meta["execution_result"]["argv_digest"] = "f" * 64
+            with self.subTest(variant=variant), self.assertRaises(RuntimeError):
+                CORE.apply_recover_pre_dispatch(args, meta)
+            self.assertIn("execution_reservation", meta)
+            if variant in {"result", "conflicting-result"}:
+                with self.subTest(dispatch=variant), self.assertRaises(RuntimeError):
+                    CORE.apply_execution_dispatch(args, meta)
+
+    def test_crash_after_prepared_commit_allows_exact_recovery_after_restart(self) -> None:
+        backend, start = self.predispatch_fixture()
+        context = multiprocessing.get_context("fork")
+        process = context.Process(
+            target=predispatch_crash_after_commit, args=(start, "execution-start")
+        )
+        process.start()
+        process.join(15)
+        self.assertEqual(-signal.SIGKILL, process.exitcode)
+        reopened = SQLiteBackend(self.database, BINDING, self.tasks)
+        self.assertEqual("prepared", reopened.load_tasks()[0][1]["execution_reservation"]["phase"])
+        CORE.mutate(
+            argparse.Namespace(
+                task="AR-0001", owner="worker-a", expected_revision=2, execution_id="a" * 32
+            ),
+            "recover-pre-dispatch",
+        )
+        self.assertNotIn("execution_reservation", backend.load_tasks()[0][1])
+
+    def test_crash_after_dispatch_authorization_stays_ambiguous(self) -> None:
+        backend, start = self.predispatch_fixture()
+        CORE.mutate(start, "execution-start")
+        args = argparse.Namespace(
+            task="AR-0001", owner="worker-a", expected_revision=2, execution_id="a" * 32
+        )
+        context = multiprocessing.get_context("fork")
+        process = context.Process(
+            target=predispatch_crash_after_commit, args=(args, "execution-dispatch")
+        )
+        process.start()
+        process.join(15)
+        self.assertEqual(-signal.SIGKILL, process.exitcode)
+        self.assertEqual(
+            "dispatch-authorized", backend.load_tasks()[0][1]["execution_reservation"]["phase"]
+        )
+        args.expected_revision = 3
+        with self.assertRaisesRegex(RuntimeError, "requires proof"):
+            CORE.mutate(args, "recover-pre-dispatch")
 
     def test_high_frequency_same_and_different_task_writers_have_no_lost_updates(self) -> None:
         backend = self.create([task("AR-0001"), task("AR-0002")])

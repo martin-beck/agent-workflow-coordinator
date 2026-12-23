@@ -967,7 +967,12 @@ class SQLiteBackend:
         """Apply one transition and CAS the authoritative revision in one transaction."""
         with self.transaction(
             validate_projection=kind
-            not in {"execution-result", "retry-circuit-resolve", "retry-circuit-complete"}
+            not in {
+                "execution-result",
+                "recover-pre-dispatch",
+                "retry-circuit-resolve",
+                "retry-circuit-complete",
+            }
         ) as connection:
             tasks = self._load(connection)
             selected = next((task for task in tasks if task[1]["id"] == task_id), None)

@@ -28,6 +28,10 @@
   an exact execution ID, an absent former worker, and a local evidence reference/digest. It rejects
   live reservations and reservations with an exact durable result, then records a bounded audit entry
   and atomically reopens the expired claim.
+- `recover-pre-dispatch`: exact-owner, exact-revision recovery of a bound execution that is still
+  durably `prepared`. It races safely with dispatch authorization, records an audit tombstone, and
+  keeps the claim; legacy or dispatch-authorized reservations remain fenced. If projection export
+  fails after commit, inspect authority before repeating the operation.
 - `run`: execute a bounded command outside the lock, then record its classified result.
 - `gate`: record a revision-bound gate event. Generic task gates use the ordered `role`, `spec`,
   and `decision` stages; legacy interaction gates remain compatible.

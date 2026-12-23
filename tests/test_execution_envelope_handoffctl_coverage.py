@@ -167,6 +167,31 @@ class ExecutionEnvelopeHandoffctlCoverageTest(unittest.TestCase):
             CORE._cmd_run_fenced(args)
         launched.assert_not_called()
 
+    def test_dispatch_authorization_failure_never_launches_child(self) -> None:
+        args = argparse.Namespace(
+            task="AR-0001",
+            owner="worker-a",
+            command=["would-not-run"],
+            command_class="test",
+            scope_path=[],
+            timeout_seconds=10,
+            _envelope_worktree=str(self.root / "product"),
+        )
+        current = {"task_revision": 7}
+        with (
+            patch.object(CORE, "backend_selection", return_value={"backend": "sqlite"}),
+            patch.object(CORE, "require_active_owner", return_value=CORE.DEFAULT_EVIDENCE_POLICY),
+            patch.object(CORE, "run_envelope_timeout", return_value=20),
+            patch.object(CORE, "sandboxed_envelope_command", return_value=["would-not-run"]),
+            patch.object(CORE, "locate", return_value=(self.root / "task", current, "")),
+            patch.object(CORE, "mutate", side_effect=[None, RuntimeError("authorization failed")]),
+            patch.object(CORE.al, "policy", return_value=None),
+            patch.object(CORE.subprocess, "run") as launched,
+            self.assertRaisesRegex(RuntimeError, "authorization failed"),
+        ):
+            CORE._cmd_run_fenced(args)
+        launched.assert_not_called()
+
     def test_completion_failure_preserves_durable_result_and_skips_reconciliation(self) -> None:
         """A recorded result is retained when exact reservation completion is rejected."""
         args = argparse.Namespace(task="AR-0001", owner="worker-a", command=["true"])

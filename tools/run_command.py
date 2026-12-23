@@ -201,7 +201,15 @@ def cmd_run_fenced(  # noqa: C901
             )
             runtime.mutate(reserve, "execution-start", policy)
             _, reserved, _ = runtime.locate(args.task)
-            execution_revision = int(reserved["task_revision"])
+            dispatch = argparse.Namespace(
+                task=args.task,
+                owner=args.owner,
+                expected_revision=reserved["task_revision"],
+                execution_id=execution_id,
+            )
+            runtime.mutate(dispatch, "execution-dispatch", policy)
+            _, authorized, _ = runtime.locate(args.task)
+            execution_revision = int(authorized["task_revision"])
         else:
             identity = runtime.retry_circuit.normalized_identity(
                 command_hash,

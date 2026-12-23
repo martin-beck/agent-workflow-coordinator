@@ -25,6 +25,7 @@ OPERATIONS = (
     "bind-envelope",
     "recover_expired",
     "recover-execution",
+    "recover-pre-dispatch",
     "abandon-execution",
     "change-drift",
     "assumption",

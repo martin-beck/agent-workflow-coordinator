@@ -317,6 +317,7 @@ LIFECYCLE_MUTATION_COMMANDS = (
     "unblock",
     "recover-expired",
     "recover-execution",
+    "recover-pre-dispatch",
     "abandon-execution",
     "update",
     "change-drift",
@@ -2884,6 +2885,14 @@ def apply_execution_finish(args: argparse.Namespace, meta: Meta) -> str:
     return execution_lifecycle.finish(_EXECUTION_RUNTIME, args, meta)
 
 
+def apply_execution_dispatch(args: argparse.Namespace, meta: Meta) -> str:
+    return execution_lifecycle.authorize_dispatch(_EXECUTION_RUNTIME, args, meta)
+
+
+def apply_recover_pre_dispatch(args: argparse.Namespace, meta: Meta) -> str:
+    return execution_lifecycle.recover_pre_dispatch(_EXECUTION_RUNTIME, args, meta)
+
+
 def apply_execution_result(args: argparse.Namespace, meta: Meta) -> str:
     return execution_lifecycle.result(_EXECUTION_RUNTIME, args, meta)
 
@@ -3109,6 +3118,7 @@ def lifecycle_transition_handler(
         "unblock": lambda: apply_unblock(args, meta, tasks),
         "recover-expired": lambda: apply_recover_expired_transition(args, meta, tasks),
         "recover-execution": lambda: apply_recover_execution(args, meta),
+        "recover-pre-dispatch": lambda: apply_recover_pre_dispatch(args, meta),
         "abandon-execution": lambda: apply_abandon_execution(args, meta),
         "gate": lambda: apply_gate(args, meta),
         "change-drift": lambda: change_drift.apply(
@@ -3136,6 +3146,7 @@ def lifecycle_transition_handler(
         "bind-envelope": lambda: apply_bind_envelope(args, meta),
         "replace-envelope": lambda: apply_replace_envelope(args, meta),
         "execution-start": lambda: apply_execution_start(args, meta),
+        "execution-dispatch": lambda: apply_execution_dispatch(args, meta),
         "execution-result": lambda: apply_execution_result(args, meta),
         "execution-finish": lambda: apply_execution_finish(args, meta),
     }
@@ -3372,6 +3383,7 @@ def mutate(args: argparse.Namespace, kind: str, policy: EvidencePolicy | None = 
         "pause",
         "recover-expired",
         "recover-execution",
+        "recover-pre-dispatch",
         "abandon-execution",
         "recover-worktree-binding",
         "edit-dependencies",
@@ -4999,6 +5011,11 @@ def main() -> int:
     item.add_argument("task")
     item.add_argument("--expected-revision", type=int, required=True)
     item.add_argument("--note", required=True)
+    item = commands.add_parser("recover-pre-dispatch")
+    item.add_argument("task")
+    item.add_argument("--owner", required=True)
+    item.add_argument("--expected-revision", type=int, required=True)
+    item.add_argument("--execution-id", required=True)
     item = commands.add_parser("abandon-execution")
     item.add_argument("task")
     item.add_argument("--expected-revision", type=int, required=True)

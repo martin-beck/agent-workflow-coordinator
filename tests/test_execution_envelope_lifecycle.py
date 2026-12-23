@@ -18,6 +18,70 @@ from test_handoffctl import CORE, HandoffTest
 class ExecutionEnvelopeLifecycleTest(HandoffTest):
     """Keep envelope lifecycle coverage outside the vendor-size-capped module."""
 
+    def test_pre_dispatch_fail_closed_boundaries(self) -> None:
+        """Invalid, expired, mismatched and full-history fences cannot be cleared."""
+        meta: dict[str, object] = {
+            "id": "AR-0001",
+            "owner": "worker-a",
+            "status": "in_progress",
+            "claim_expires": "2099-01-01T00:00:00+00:00",
+            "task_revision": 5,
+            "execution_envelope": {},
+            "execution_envelope_digest": "sha256:" + "a" * 64,
+        }
+        args = argparse.Namespace(
+            task="AR-0001",
+            owner="worker-a",
+            expected_revision=5,
+            execution_id="b" * 32,
+            execution_expires_at="2099-01-01T00:00:00+00:00",
+            command_class="test",
+            scope_digest="sha256:" + "c" * 64,
+            argv_digest="d" * 64,
+            note="done",
+        )
+        for operation in (CORE.apply_execution_dispatch, CORE.apply_recover_pre_dispatch):
+            with (
+                self.subTest(operation=operation.__name__),
+                self.assertRaisesRegex(RuntimeError, "valid reservation"),
+            ):
+                operation(args, dict(meta))
+        CORE.apply_execution_start(args, meta)
+        reservation = cast(dict[str, object], meta["execution_reservation"])
+        different = argparse.Namespace(**vars(args))
+        different.execution_id = "e" * 32
+        for operation in (CORE.apply_execution_dispatch, CORE.apply_recover_pre_dispatch):
+            with (
+                self.subTest(operation=operation.__name__),
+                self.assertRaisesRegex(RuntimeError, "identity does not match"),
+            ):
+                operation(different, meta)
+        reservation["owner"] = "worker-b"
+        for operation in (CORE.apply_execution_dispatch, CORE.apply_recover_pre_dispatch):
+            with (
+                self.subTest(owner=operation.__name__),
+                self.assertRaisesRegex(RuntimeError, "identity does not match"),
+            ):
+                operation(args, meta)
+        reservation["owner"] = "worker-a"
+        with self.assertRaisesRegex(RuntimeError, "requires dispatch authorization"):
+            CORE.apply_execution_finish(args, meta)
+        reservation["expires_at"] = "2000-01-01T00:00:00+00:00"
+        with self.assertRaisesRegex(RuntimeError, "has expired"):
+            CORE.apply_execution_dispatch(args, meta)
+        reservation["expires_at"] = "2099-01-01T00:00:00+00:00"
+        with (
+            patch.object(
+                CORE.execution_lifecycle.execution_abandonment, "valid_records", return_value=False
+            ),
+            self.assertRaisesRegex(RuntimeError, "invalid or full"),
+        ):
+            CORE.apply_recover_pre_dispatch(args, meta)
+        self.assertIs(meta["execution_reservation"], reservation)
+        CORE.apply_execution_dispatch(args, meta)
+        with self.assertRaisesRegex(RuntimeError, "requires a prepared reservation"):
+            CORE.apply_execution_dispatch(args, meta)
+
     def test_execution_reservation_is_exact_and_blocks_lifecycle_mutation(self) -> None:
         """A second worker cannot reuse or invalidate a bound command fence."""
         meta: dict[str, object] = {
@@ -62,6 +126,14 @@ class ExecutionEnvelopeLifecycleTest(HandoffTest):
             returncode=0,
             recorded_at="2099-01-01T00:00:00+00:00",
         )
+        with self.assertRaisesRegex(RuntimeError, "requires dispatch authorization"):
+            CORE.apply_execution_result(result, meta)
+        CORE.apply_execution_dispatch(
+            argparse.Namespace(
+                task="AR-0001", owner="worker-a", expected_revision=5, execution_id="b" * 32
+            ),
+            meta,
+        )
         self.assertIn("Recorded execution result", CORE.apply_execution_result(result, meta))
         finish = argparse.Namespace(
             task="AR-0001",
@@ -78,6 +150,9 @@ class ExecutionEnvelopeLifecycleTest(HandoffTest):
         reservation = cast(dict[str, object], meta["execution_reservation"])
         reservation["expires_at"] = "2000-01-01T00:00:00+00:00"
         recover = argparse.Namespace(task="AR-0001", expected_revision=5, note="worker exited")
+        with self.assertRaisesRegex(RuntimeError, "requires pre-dispatch recovery"):
+            CORE.apply_recover_execution(recover, meta)
+        reservation["phase"] = "dispatch-authorized"
         with (
             patch.object(CORE, "require_claimed_worker_absent") as absent,
             self.assertRaisesRegex(RuntimeError, "EXECUTION_RESULT_UNKNOWN"),

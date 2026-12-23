@@ -186,7 +186,15 @@ without a mutating class receive no writable project path. Before a bound comman
 `handoffctl` commits a revision-CAS execution fence carrying the owner, envelope digest,
 command class, scope digest, argv digest, and deadline. With replicated Git authority, workers
 begin only after that mutation has been pushed; competing clones therefore fail before launching a
-subprocess. Lifecycle changes
+subprocess. New reservations begin in a `prepared` phase and are durably changed to
+`dispatch-authorized` before any child or helper starts. The current owner can use
+`recover-pre-dispatch TASK --owner OWNER --expected-revision REV --execution-id ID` to clear only
+the exact prepared reservation under the same execution fence; this records an audit tombstone and
+leaves the claim intact. A failed projection export can be reported after that recovery is committed;
+inspect the authoritative task revision before retrying. Legacy reservations without a phase and
+any dispatch-authorized reservation are ambiguous and cannot use this recovery path, even if a
+process died before it spawned a child. Do not mix coordinator versions during active executions.
+Lifecycle changes
 cannot bypass either live or expired execution fences. An expired execution fence normally requires the explicit
 `recover-execution` path, which independently verifies the claim worker has exited and the exact durable
 command-result evidence exists before clearing it. If no matching result can be recovered, a state-root

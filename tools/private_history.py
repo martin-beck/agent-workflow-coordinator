@@ -42,6 +42,7 @@ BODY_EVENT_KINDS = frozenset(
         "unblock",
         "recover-expired",
         "recover-execution",
+        "recover-pre-dispatch",
         "abandon-execution",
         "update",
         "change-drift",
@@ -61,6 +62,7 @@ BODY_EVENT_KINDS = frozenset(
         "recover-worktree-binding",
         "repair-predicate-ledger",
         "execution-start",
+        "execution-dispatch",
         "execution-result",
         "execution-finish",
     }

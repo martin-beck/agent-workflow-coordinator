@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from types import SimpleNamespace
 from typing import Any, cast
 
 if __package__:
@@ -16,6 +17,11 @@ else:  # pragma: no cover - direct handoffctl execution
     import execution_receipt  # type: ignore[import-not-found,no-redef]
 
 type Meta = dict[str, Any]
+
+
+def _has_execution_result(meta: Meta, execution_id: str) -> bool:
+    result = meta.get("execution_result")
+    return isinstance(result, dict) and result.get("execution_id") == execution_id
 
 
 def start(runtime: Any, args: Any, meta: Meta) -> str:
@@ -49,11 +55,65 @@ def start(runtime: Any, args: Any, meta: Meta) -> str:
         "scope_digest": args.scope_digest,
         "argv_digest": args.argv_digest,
         "expires_at": expires.replace(microsecond=0).isoformat(),
+        "phase": "prepared",
     }
     claim_expiry = runtime.parse_claim_expiry(meta.get("claim_expires"))
     if claim_expiry < expires:
         meta["claim_expires"] = expires.replace(microsecond=0).isoformat()
     return f"Reserved bound execution {execution_id}."
+
+
+def authorize_dispatch(runtime: Any, args: Any, meta: Meta) -> str:
+    """Durably make an exact prepared reservation potentially dispatched."""
+    runtime.require_active_binding_owner(args, meta)
+    reservation = meta.get("execution_reservation")
+    if not runtime.valid_execution_reservation(reservation):
+        raise RuntimeError("dispatch authorization requires a valid reservation")
+    reservation = cast(Meta, reservation)
+    if (
+        reservation.get("execution_id") != args.execution_id
+        or reservation.get("owner") != args.owner
+    ):
+        raise RuntimeError("dispatch authorization reservation identity does not match")
+    if reservation.get("phase") != "prepared":
+        raise RuntimeError("dispatch authorization requires a prepared reservation")
+    if runtime.live_execution_reservation(meta) is None:
+        raise RuntimeError("dispatch authorization reservation has expired")
+    if _has_execution_result(meta, args.execution_id):
+        raise RuntimeError("dispatch authorization rejects an existing result")
+    reservation["phase"] = "dispatch-authorized"
+    return f"Authorized dispatch of bound execution {args.execution_id}."
+
+
+def recover_pre_dispatch(runtime: Any, args: Any, meta: Meta) -> str:
+    """Clear only exact, durably prepared work and retain an audit tombstone."""
+    runtime.require_active_binding_owner(args, meta)
+    reservation = meta.get("execution_reservation")
+    if not runtime.valid_execution_reservation(reservation):
+        raise RuntimeError("pre-dispatch recovery requires a valid reservation")
+    reservation = cast(Meta, reservation)
+    if (
+        reservation.get("execution_id") != args.execution_id
+        or reservation.get("owner") != args.owner
+    ):
+        raise RuntimeError("pre-dispatch reservation identity does not match")
+    if reservation.get("phase") != "prepared":
+        raise RuntimeError("pre-dispatch recovery requires proof of a prepared reservation")
+    if _has_execution_result(meta, args.execution_id):
+        raise RuntimeError("pre-dispatch recovery rejects an existing result")
+    evidence = SimpleNamespace(
+        execution_id=args.execution_id,
+        evidence_ref="coordinator/pre-dispatch",
+        evidence_digest=execution_abandonment.reservation_digest(reservation),
+    )
+    record = execution_abandonment.build(reservation, evidence, runtime.now())
+    records = list(cast(list[Meta], meta.get("execution_abandonments", [])))
+    records.append(record)
+    if not execution_abandonment.valid_records(records):
+        raise RuntimeError("execution abandonment history is invalid or full")
+    meta["execution_abandonments"] = records
+    meta.pop("execution_reservation", None)
+    return f"Recovered undispatched execution {args.execution_id} with an audit tombstone."
 
 
 def finish(runtime: Any, args: Any, meta: Meta) -> str:
@@ -64,6 +124,8 @@ def finish(runtime: Any, args: Any, meta: Meta) -> str:
     if reservation.get("owner") != args.owner:
         raise RuntimeError("execution reservation owner does not match")
     runtime.require_optional_revision(args, meta)
+    if reservation.get("phase") == "prepared":
+        raise RuntimeError("execution finish requires dispatch authorization")
     if not runtime.execution_result_matches(cast(Meta, reservation), meta.get("execution_result")):
         raise RuntimeError("execution finish requires an exact durable result")
     meta.pop("execution_reservation", None)
@@ -75,6 +137,8 @@ def result(runtime: Any, args: Any, meta: Meta) -> str:
     reservation = meta.get("execution_reservation")
     if not isinstance(reservation, dict) or reservation.get("execution_id") != args.execution_id:
         raise RuntimeError("execution reservation no longer matches this command")
+    if reservation.get("phase") == "prepared":
+        raise RuntimeError("execution result requires dispatch authorization")
     runtime.require_optional_revision(args, meta)
     try:
         recorded = execution_receipt.build(reservation, args)
@@ -97,6 +161,8 @@ def recover(runtime: Any, args: Any, meta: Meta) -> str:
     valid_reservation = cast(Meta, reservation)
     if runtime.live_execution_reservation(meta) is not None:
         raise RuntimeError("EXECUTION_IN_PROGRESS: execution reservation has not expired")
+    if valid_reservation.get("phase") == "prepared":
+        raise RuntimeError("prepared execution requires pre-dispatch recovery")
     runtime.require_claimed_worker_absent(meta)
     if not runtime.execution_result_matches(valid_reservation, meta.get("execution_result")):
         raise RuntimeError(

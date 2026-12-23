@@ -904,7 +904,9 @@ def valid_reservation(value: object) -> bool:  # noqa: C901
         "argv_digest",
         "expires_at",
     }
-    if not isinstance(value, dict) or set(value) != required:
+    if not isinstance(value, dict) or set(value) not in (required, required | {"phase"}):
+        return False
+    if "phase" in value and value["phase"] not in {"prepared", "dispatch-authorized"}:
         return False
     if not re.fullmatch(r"[0-9a-f]{32}", str(value.get("execution_id", ""))):
         return False
