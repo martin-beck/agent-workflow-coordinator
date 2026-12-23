@@ -52,6 +52,7 @@ def normalized_identity(
         "test",
         "source-write",
         "git-publication",
+        "network-only",
     }:
         raise ValueError("retry circuit command class is invalid")
     if len(scope_paths) > 64 or any(

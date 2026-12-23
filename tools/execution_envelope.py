@@ -25,7 +25,7 @@ TASK = re.compile(r"^AR-[0-9]{4}$")
 REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{2,255}$")
 ENVELOPE_ID = re.compile(r"^AR-[0-9]{4}-e[1-9][0-9]*$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
-COMMAND_CLASSES = frozenset({"read", "test", "source-write", "git-publication"})
+COMMAND_CLASSES = frozenset({"read", "test", "source-write", "git-publication", "network-only"})
 CAPABILITY_KEYS = frozenset({"git_metadata", "network"})
 ROOT_NAMES = frozenset({"product", "state", "source"})
 ROOT_SELECTORS = {"product-root": "product", "state-root": "state", "source-root": "source"}
@@ -639,14 +639,16 @@ def _capability_denial(
         return Preflight(
             False, "GIT_METADATA_CAPABILITY_DENIED", "git metadata capability is required"
         )
-    if authorize_external_side_effects and command_class != "git-publication":
+    if authorize_external_side_effects and command_class not in {"git-publication", "network-only"}:
         return Preflight(
-            False, "EXTERNAL_SIDE_EFFECTS_DENIED", "external side effects require git-publication"
+            False, "EXTERNAL_SIDE_EFFECTS_DENIED", "external side effects require a network command"
         )
     if authorize_external_side_effects and not network_allowed:
         return Preflight(False, "NETWORK_CAPABILITY_DENIED", "network capability is not authorized")
+    if command_class == "network-only" and not network_allowed:
+        return Preflight(False, "NETWORK_CAPABILITY_DENIED", "network capability is not authorized")
     if (
-        command_class == "git-publication"
+        command_class in {"git-publication", "network-only"}
         and network_allowed
         and not authorize_external_side_effects
     ):
@@ -683,6 +685,8 @@ def preflight(  # noqa: C901 - root validation and capability gates are fail-clo
             validate_external_root(source_root, "source")
         except RuntimeError as error:
             return Preflight(False, "PATH_SCOPE_UNAVAILABLE", str(error))
+    if command_class == "network-only" and paths:
+        return Preflight(False, "PATH_OUTSIDE_SCOPE", "network-only mounts no project paths")
     envelope, denial = _bound_envelope(meta)
     if denial is not None or envelope is None:
         return denial or Preflight(False, "ENVELOPE_INVALID", "envelope could not be loaded")
@@ -739,8 +743,10 @@ def sandboxed_envelope_command(args: Any) -> list[str]:  # noqa: C901
             raise RuntimeError("credential handoff requires an authorized execution envelope")
         return list(args.command)
     if credential_fd is not None:
-        if args.command_class != "git-publication" or not getattr(args, "_envelope_network", False):
-            raise RuntimeError("credential handoff requires authorized git-publication network")
+        if args.command_class not in {"git-publication", "network-only"} or not getattr(
+            args, "_envelope_network", False
+        ):
+            raise RuntimeError("credential handoff requires authorized network command")
         if type(credential_fd) is not int or credential_fd < 3:
             raise RuntimeError("credential handoff fd must be an inherited descriptor >= 3")
         if not args.command or args.command[0] != "/worktree/state/tools/credential_exec.py":
@@ -749,6 +755,10 @@ def sandboxed_envelope_command(args: Any) -> list[str]:  # noqa: C901
             )
         if len(args.command) < 4 or args.command[1:3] != ["--credential-fd", str(credential_fd)]:
             raise RuntimeError("credential handoff descriptor must match helper arguments")
+    if getattr(args, "command_class", None) == "network-only" and (
+        read_scope or write_scope or git_metadata
+    ):
+        raise RuntimeError("network-only may not mount project paths or Git metadata")
     if shutil.which("bwrap") is None:
         raise RuntimeError("execution envelope sandbox requires bubblewrap (bwrap)")
     root = Path(worktree).absolute()
@@ -780,7 +790,7 @@ def sandboxed_envelope_command(args: Any) -> list[str]:  # noqa: C901
             (Path(relative) if relative.startswith("/") else Path("/worktree") / relative).parents
         )
     command = sandbox_base_command(network=getattr(args, "_envelope_network", False))
-    if linked_projection:
+    if linked_projection or getattr(args, "command_class", None) == "network-only":
         command.append("--unshare-pid")
     command.extend(["--symlink", "usr/bin", "/bin"])
     if getattr(args, "_envelope_network", False):

@@ -335,7 +335,7 @@ def apply_record(args: argparse.Namespace, meta: Meta, selected: Meta | None, at
     state["cost_units"] += int(getattr(args, "cost_units", 0))
     state["external_side_effects"] += int(
         bool(getattr(args, "external_side_effect", False))
-        or getattr(args, "command_class", None) == "git-publication"
+        or getattr(args, "command_class", None) in {"git-publication", "network-only"}
     )
     breach = _breach(state, selected, at, int(getattr(args, "autonomy_diff_bytes", 0)))
     if breach is not None and state["hold"] is None:

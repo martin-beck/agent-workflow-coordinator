@@ -128,8 +128,54 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
             _envelope_git_metadata=False,
             _envelope_network=False,
         )
-        with self.assertRaisesRegex(RuntimeError, "authorized git-publication"):
+        with self.assertRaisesRegex(RuntimeError, "authorized network command"):
             sandboxed_envelope_command(args)
+
+    def test_network_only_accepts_credential_without_git_metadata(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "tools").mkdir()
+            (root / "tools" / "credential_exec.py").write_text("", encoding="utf-8")
+            (root / "src").mkdir()
+            args = argparse.Namespace(
+                command=["/worktree/state/tools/credential_exec.py", "--credential-fd", "9", "gh"],
+                command_class="network-only",
+                credential_fd=9,
+                _envelope_worktree=str(root),
+                _envelope_write_scope=[],
+                _envelope_read_scope=[],
+                _envelope_git_metadata=False,
+                _envelope_network=True,
+                _envelope_state_root=str(root),
+            )
+            with patch("tools.execution_envelope.shutil.which", return_value="bwrap"):
+                payload = json.loads(sandboxed_envelope_command(args)[4])
+            self.assertFalse(payload["specification"]["linked_projection"])
+            mounts = [item["relative"] for item in payload["specification"]["mounts"]]
+            self.assertNotIn(".git", mounts)
+            self.assertNotIn("product/.git", mounts)
+
+    def test_network_only_rejects_all_explicit_mounts(self) -> None:
+        args = argparse.Namespace(
+            command=["true"],
+            command_class="network-only",
+            credential_fd=None,
+            _envelope_worktree="/fixture",
+            _envelope_read_scope=[],
+            _envelope_write_scope=[],
+            _envelope_git_metadata=False,
+        )
+        for field, value in (
+            ("_envelope_read_scope", ["product:src"]),
+            ("_envelope_write_scope", ["product:src"]),
+            ("_envelope_git_metadata", True),
+        ):
+            with self.subTest(field=field):
+                previous = getattr(args, field)
+                setattr(args, field, value)
+                with self.assertRaisesRegex(RuntimeError, "may not mount project paths"):
+                    sandboxed_envelope_command(args)
+                setattr(args, field, previous)
 
     def test_credential_requires_bound_envelope_and_matching_helper_arguments(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "authorized execution envelope"):
@@ -175,6 +221,47 @@ class ExecutionSandboxFailureTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is required for sandbox verification")
 class ExecutionSandboxTests(unittest.TestCase):
     """Verify shell commands cannot escape the declared writable paths."""
+
+    def test_network_only_linked_worktree_ignores_shared_git_metadata(self) -> None:
+        with TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            repo, worktree, state = base / "repo", base / "linked", base / "state"
+            repo.mkdir()
+            state.mkdir()
+            for arguments in (
+                ["init", "-q"],
+                ["config", "user.name", "Fixture"],
+                ["config", "user.email", "fixture@example.invalid"],
+                ["commit", "--allow-empty", "-qm", "fixture"],
+                ["worktree", "add", "-q", "-b", "fixture", str(worktree)],
+            ):
+                subprocess.run(["git", "-C", str(repo), *arguments], check=True)  # noqa: S603, S607
+            (repo / ".git").chmod(0o770)
+            (worktree / "src").mkdir()
+            (worktree / "src" / "item").write_text("visible", encoding="utf-8")
+            descriptor = os.open(worktree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                args = argparse.Namespace(
+                    command=["sh", "-c", "test ! -e product/src/item && test ! -e product/.git"],
+                    command_class="network-only",
+                    _envelope_worktree=str(worktree),
+                    _envelope_worktree_fd=descriptor,
+                    _envelope_state_root=str(state),
+                    _envelope_read_scope=[],
+                    _envelope_write_scope=[],
+                    _envelope_git_metadata=False,
+                    _envelope_network=True,
+                )
+                result = subprocess.run(  # noqa: S603
+                    sandboxed_envelope_command(args),
+                    pass_fds=(descriptor,),
+                    capture_output=True,
+                    check=False,
+                    timeout=30,
+                )
+                self.assertEqual(0, result.returncode, result.stderr.decode())
+            finally:
+                os.close(descriptor)
 
     def test_linked_worktree_metadata_does_not_expose_siblings(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -771,6 +858,79 @@ class ExecutionSandboxTests(unittest.TestCase):
                 server.shutdown()
                 worker.join(timeout=5)
                 server.server_close()
+
+    def test_network_only_handoff_executes_in_real_sandbox(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "tools").mkdir()
+            helper = Path(__file__).resolve().parents[1] / "tools" / "credential_exec.py"
+            shutil.copy2(helper, root / "tools" / "credential_exec.py")
+            fake_gh = root / "gh"
+            fake_gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                'if sys.argv[1:] == ["auth", "login", "--with-token"]:\n'
+                '    raise SystemExit(0 if sys.stdin.buffer.read() == b"fixture-value\\n" else 1)\n'
+                "raise SystemExit(2)\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o755)
+            for value, expected in ((b"fixture-value\n", 0), (b"wrong-value\n", 1)):
+                with self.subTest(valid=expected == 0):
+                    read_fd, write_fd = os.pipe()
+                    try:
+                        os.write(write_fd, value)
+                        os.close(write_fd)
+                        write_fd = -1
+                        args = argparse.Namespace(
+                            command=[
+                                "/worktree/state/tools/credential_exec.py",
+                                "--credential-fd",
+                                str(read_fd),
+                                "sh",
+                                "-c",
+                                "test ! -e /proc/self/fd/$1 && echo handoff-complete",
+                                "sh",
+                                str(read_fd),
+                            ],
+                            command_class="network-only",
+                            credential_fd=read_fd,
+                            _envelope_worktree=str(root),
+                            _envelope_write_scope=[],
+                            _envelope_read_scope=[],
+                            _envelope_git_metadata=False,
+                            _envelope_network=True,
+                            _envelope_state_root=str(root),
+                        )
+                        command = sandboxed_envelope_command(args)
+                        payload = json.loads(command[4])
+                        payload["command"].extend(
+                            [
+                                "--dir",
+                                "/fixture-bin",
+                                "--ro-bind",
+                                str(fake_gh),
+                                "/fixture-bin/gh",
+                                "--setenv",
+                                "PATH",
+                                "/fixture-bin:/usr/bin",
+                            ]
+                        )
+                        command[4] = json.dumps(payload)
+                        result = subprocess.run(  # noqa: S603
+                            command,
+                            check=False,
+                            pass_fds=(read_fd,),
+                            capture_output=True,
+                            timeout=15,
+                        )
+                        self.assertEqual(expected, result.returncode, result.stderr.decode())
+                        self.assertNotIn(value.strip(), result.stdout + result.stderr)
+                        self.assertEqual(expected == 0, b"handoff-complete" in result.stdout)
+                    finally:
+                        os.close(read_fd)
+                        if write_fd >= 0:
+                            os.close(write_fd)
 
     def test_publication_handoff_executes_in_real_sandbox(self) -> None:
         with TemporaryDirectory() as temporary:
