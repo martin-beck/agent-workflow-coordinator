@@ -5,6 +5,7 @@
 
 import argparse
 import ast
+import datetime as dt
 import hashlib
 import importlib.util
 import inspect
@@ -358,7 +359,9 @@ class SQLiteStorageTest(unittest.TestCase):
                 lambda _meta, tasks: (note, CORE._transition_note(tasks[0][2], note, at)),  # noqa: B023
             )
         self.assertGreater(len(backend.load_tasks()[0][2].encode()), 200000)
-        args = argparse.Namespace(task="AR-0001", json=True, observed_at=None)
+        args = argparse.Namespace(
+            task="AR-0001", json=True, observed_at=dt.datetime(2026, 9, 8, tzinfo=dt.UTC)
+        )
         with patch.object(CORE, "config", return_value={"projects_root": str(self.root)}):
             for dispatch in (resume_card_runtime.dispatch, campaign_runtime.dispatch):
                 first, second = io.StringIO(), io.StringIO()
