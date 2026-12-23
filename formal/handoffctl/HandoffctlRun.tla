@@ -20,10 +20,10 @@ ExecutionIdentity(p) ==
     [task_id |-> p, owner |-> p, argv_sha256 |-> p, execution_id |-> p]
 ExecutionIdentities == {ExecutionIdentity(p) : p \in Processes}
 
-Phases == {"preflight", "reserved", "effected", "journaled", "recorded",
+Phases == {"preflight", "reserved", "authorized", "effected", "journaled", "recorded",
            "released", "done"}
 Results ==
-    {"pending", "preflight_rejected", "completed", "task_record_failed",
+    {"pending", "preflight_rejected", "prepared_recovered", "completed", "task_record_failed",
      "journal_failed", "reservation_completion_failed", "post_reconcile_failed"}
 
 VARIABLES phase, preflightReady, reservation, admitted, externalEffect,
@@ -60,8 +60,25 @@ ReserveExecution(p) ==
     /\ admitted' = [admitted EXCEPT ![p] = TRUE]
     /\ UNCHANGED <<preflightReady, externalEffect, journal, evidence, taskRecord, result>>
 
-RunExternal(p) ==
+AuthorizeDispatch(p) ==
     /\ phase[p] = "reserved"
+    /\ reservation = p
+    /\ admitted[p]
+    /\ phase' = [phase EXCEPT ![p] = "authorized"]
+    /\ UNCHANGED <<preflightReady, reservation, admitted, externalEffect,
+                   journal, evidence, taskRecord, result>>
+
+RecoverPrepared(p) ==
+    /\ phase[p] = "reserved"
+    /\ reservation = p
+    /\ phase' = [phase EXCEPT ![p] = "done"]
+    /\ reservation' = NoReservation
+    /\ result' = [result EXCEPT ![p] = "prepared_recovered"]
+    /\ UNCHANGED <<preflightReady, admitted, externalEffect,
+                   journal, evidence, taskRecord>>
+
+RunExternal(p) ==
+    /\ phase[p] = "authorized"
     /\ reservation = p
     /\ admitted[p]
     /\ phase' = [phase EXCEPT ![p] = "effected"]
@@ -142,7 +159,8 @@ RetainUnknownFence(p) ==
     /\ UNCHANGED vars
 
 Step(p) ==
-    RejectPreflight(p) \/ ReserveExecution(p) \/ RunExternal(p) \/
+    RejectPreflight(p) \/ ReserveExecution(p) \/ AuthorizeDispatch(p) \/
+    RecoverPrepared(p) \/ RunExternal(p) \/
     RecordJournal(p) \/ FailJournal(p) \/ RecordTask(p) \/ FailTaskRecord(p) \/
     ReleaseReservation(p) \/ FailReservationCompletion(p) \/
     FinishReconcile(p) \/ FailReconcile(p) \/ RecoverRecordedFence(p) \/
@@ -177,12 +195,15 @@ NoEffectWithoutReservation ==
 
 LiveReservationMatchesReservedPhase ==
     reservation # NoReservation =>
-        \/ phase[reservation] \in {"reserved", "effected", "journaled", "recorded"}
+        \/ phase[reservation] \in {"reserved", "authorized", "effected", "journaled", "recorded"}
         \/ /\ phase[reservation] = "done"
            /\ result[reservation] \in {"journal_failed", "task_record_failed", "reservation_completion_failed"}
 
 JournalPrecedesTaskRecord ==
     \A p \in Processes: taskRecord[p] => journal[p]
+
+PreparedRecoveryHasNoEffect ==
+    \A p \in Processes: result[p] = "prepared_recovered" => ~externalEffect[p]
 
 EvidenceMatchesRecordedExecution ==
     \A b \in EvidenceBackends:

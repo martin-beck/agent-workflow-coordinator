@@ -752,7 +752,7 @@ class LinkedProjectionTests(unittest.TestCase):
             self.assertRaises(linked_git_projection.ReapUnconfirmedError),
         ):
             run_command.cmd_run(runtime, args)
-        self.assertEqual(["execution-start"], events)
+        self.assertEqual(["execution-start", "execution-dispatch"], events)
         self.assertIn("execution_reservation", state)
         self.assertNotIn("execution_result", state)
         self.assertTrue((parent / "projected-data").exists())
@@ -889,7 +889,7 @@ class LinkedProjectionTests(unittest.TestCase):
                 self.assertRaises(linked_git_projection.ReapUnconfirmedError),
             ):
                 run_command.cmd_run(runtime, args)
-            self.assertEqual(["execution-start"], events)
+            self.assertEqual(["execution-start", "execution-dispatch"], events)
             self.assertIn("execution_reservation", state)
             self.assertTrue(any(parent.iterdir()))
             head_lock = self.repo / ".git/worktrees/worktree/HEAD.lock"
