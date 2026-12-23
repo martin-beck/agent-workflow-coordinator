@@ -191,7 +191,11 @@ subprocess. A new execution fence begins in a `prepared` phase and is durably ch
 `recover-pre-dispatch TASK --owner OWNER --expected-revision REV --execution-id ID` to clear only
 the exact prepared fence under the same execution lock; this records an audit tombstone and
 leaves the claim intact. A failed projection export can be reported after that recovery is committed;
-inspect the authoritative task revision before retrying. Legacy fences without a phase and
+inspect the authoritative task revision before retrying. This recovery requires an unexpired
+owner lease. If that lease expires, neither heartbeat nor `recover-expired` clears the fence;
+once the execution deadline also expires, use the stricter `abandon-execution` procedure below
+with the required worker-absence and operator evidence. This fallback reopens the task and does
+not establish that an external effect never occurred. Legacy fences without a phase and
 any dispatch-authorized fence are ambiguous and cannot use this recovery path, even if a
 process died before it spawned a child. Do not mix coordinator versions during active executions.
 Lifecycle changes
