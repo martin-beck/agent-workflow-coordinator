@@ -8,7 +8,7 @@ resolution-markers = [
 
 [[package]]
 name = "agent-workflow-coordinator-quality"
-version = "0.7.24"
+version = "0.7.25"
 source = { virtual = "." }
 
 [package.dev-dependencies]
