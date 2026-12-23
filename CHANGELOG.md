@@ -5,6 +5,8 @@
 - Support checkpoint and recovery validation of linked worktrees owned by
   independently verified product clones while retaining origin, ancestry,
   branch, registration and backlink checks.
+- Bound SQLite checkpoint projections without discarding authoritative history,
+  and reject migration to Git when it would lose checkpoint records.
 
 ## 0.7.26 - 2026-12-23
 

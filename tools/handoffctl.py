@@ -4482,7 +4482,7 @@ def cmd_migrate(args: argparse.Namespace) -> None:  # noqa: C901
         backend = mutating_sqlite_backend()
 
         def project(tasks: list[Task]) -> None:
-            private_history.require_lossless_git_export(tasks)
+            private_history.require_lossless_git_export(tasks, backend.load_checkpoint_records())
             write_sqlite_projections(tasks, already_locked=True, policy=policy)
 
         def switch() -> None:
