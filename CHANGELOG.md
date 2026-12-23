@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.27 - 2026-12-23
+
+- Support checkpoint and recovery validation of linked worktrees owned by
+  independently verified product clones while retaining origin, ancestry,
+  branch, registration and backlink checks.
+- Bound SQLite checkpoint projections without discarding authoritative history,
+  and reject migration to Git when it would lose checkpoint records.
+
 ## 0.7.26 - 2026-12-23
 
 - Add explicitly authorized network-only execution without exposing project,
