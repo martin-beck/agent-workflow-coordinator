@@ -22,6 +22,14 @@ from tools.sqlite_storage import (
 )
 
 PROJECTION_LIMIT = 200000
+CHECKPOINT_PROJECTION_MARKER = (
+    json.dumps(
+        {"projection": "incomplete", "source": "sqlite", "type": "checkpoint-history"},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    + "\n"
+)
 PROJECTION_MARKER = (
     "[Earlier task history omitted from this SQLite projection; use handoffctl task-history.]\n\n"
 )
@@ -175,15 +183,30 @@ def sqlite_projection_plan(  # noqa: C901
         errors.extend(
             core.private_text_errors(path.relative_to(core.ROOT), privacy_metadata_text(record))
         )
+    checkpoint_lines: dict[Path, list[str]] = {}
     for record in checkpoints:
         core.validate_checkpoint(record)
         path = core.checkpoint_path(core.ROOT, str(record["task"]))
-        plan[path] = (
-            plan.get(path, "") + json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+        checkpoint_lines.setdefault(path, []).append(
+            json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
         )
         errors.extend(
             core.private_text_errors(path.relative_to(core.ROOT), privacy_metadata_text(record))
         )
+    for path, lines in checkpoint_lines.items():
+        complete = "".join(lines)
+        if len(complete.encode()) <= PROJECTION_LIMIT:
+            plan[path] = complete
+            continue
+        budget = PROJECTION_LIMIT - len(CHECKPOINT_PROJECTION_MARKER.encode())
+        retained = []
+        for line in reversed(lines):
+            size = len(line.encode())
+            if size > budget:
+                break
+            retained.append(line)
+            budget -= size
+        plan[path] = CHECKPOINT_PROJECTION_MARKER + "".join(reversed(retained))
     for receipt in series:
         path = core.issue_series_service.issue_series_manifest_path(receipt)
         plan[path] = json.dumps(receipt["manifest"], indent=2, sort_keys=True) + "\n"
@@ -275,7 +298,7 @@ def export_sqlite_projections(core: Any, policy: Any = None) -> list[Path]:
         )
 
 
-def require_lossless_git_export(tasks: list[Any]) -> None:
+def require_lossless_git_export(tasks: list[Any], checkpoints: list[Any] | None = None) -> None:
     for _path, meta, body in tasks:
         full = "---\n" + json.dumps(meta, indent=2, sort_keys=True) + "\n---\n" + body
         if len(full.encode()) > PROJECTION_LIMIT:
@@ -283,6 +306,17 @@ def require_lossless_git_export(tasks: list[Any]) -> None:
                 "Git migration would lose task history; preserve SQLite authority and "
                 "use task-history until a lossless migration is available"
             )
+    by_task: dict[str, int] = {}
+    for record in checkpoints or []:
+        task = str(record["task"])
+        by_task[task] = by_task.get(task, 0) + len(
+            (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        )
+    if any(size > PROJECTION_LIMIT for size in by_task.values()):
+        raise RuntimeError(
+            "Git migration would lose checkpoint history; preserve SQLite authority "
+            "until a lossless migration is available"
+        )
 
 
 def print_task_history(core: Any, task: str) -> None:

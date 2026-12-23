@@ -24,7 +24,10 @@ constraints, revisions, append-only events, command results, checkpoints and mig
 Task Markdown and status JSON/Markdown are disposable, byte-stable projections.
 Session and checkpoint records are authoritative in the selected backend: Git stores bounded JSONL
 journals, while SQLite stores equivalent strict JSON records and regenerates those journals as
-projections. Task specifications and hierarchy edges remain part of each task record in both
+projections. An oversized SQLite checkpoint projection starts with an incomplete marker and may
+omit older or oversized records; SQLite retains the authoritative records, including for backup.
+Migration to Git fails closed if the complete checkpoint history cannot fit in a Git journal.
+Task specifications and hierarchy edges remain part of each task record in both
 backends. Directives remain a Git-authority journal and their command path stays fail-closed under
 SQLite until a dedicated backend is reviewed.
 Blocked provenance is revision-local: `pause` atomically creates the sole current-revision paused
