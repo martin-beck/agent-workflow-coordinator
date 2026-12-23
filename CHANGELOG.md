@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.26 - 2026-12-23
+
+- Add explicitly authorized network-only execution without exposing project,
+  state, source, or Git metadata; isolate and terminate detached descendants.
+- Preserve optional descriptor-based credential handoff and account for network
+  operations as external effects. Network destinations remain unrestricted.
+
 ## 0.7.25 - 2026-12-23
 
 - Record concurrent unbound command completions atomically against their own
