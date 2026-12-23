@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -441,6 +442,251 @@ class VendoredLinkedPublicationTests(unittest.TestCase):
                     "read-only gh acceptance failed; check connectivity and authentication",
                 )
                 self.assertIn("martin-beck", authenticated.stdout.splitlines())
+
+    def test_vendored_network_only_executes_without_linked_git_metadata(self) -> None:
+        with TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            base.chmod(0o700)
+            state, product, linked = (base / name for name in ("state", "product", "linked"))
+            state.mkdir()
+            product.mkdir()
+            for repo, origin in (
+                (state, "https://github.com/owner/state.git"),
+                (product, "https://github.com/owner/product.git"),
+            ):
+                subprocess.run(["git", "init", "-q", str(repo)], check=True)  # noqa: S603, S607
+                for args in (
+                    ["config", "user.name", "Fixture"],
+                    ["config", "user.email", "fixture@example.invalid"],
+                    ["config", "commit.gpgsign", "false"],
+                    ["remote", "add", "origin", origin],
+                ):
+                    subprocess.run(["git", "-C", str(repo), *args], check=True)  # noqa: S603, S607
+            subprocess.run(  # noqa: S603
+                ["/usr/bin/git", "-C", str(product), "commit", "--allow-empty", "-qm", "base"],
+                check=True,
+            )
+            subprocess.run(  # noqa: S603
+                [
+                    "/usr/bin/git",
+                    "-C",
+                    str(product),
+                    "worktree",
+                    "add",
+                    "-qb",
+                    "selected",
+                    str(linked),
+                ],
+                check=True,
+            )
+            (linked / "source").mkdir()
+            (linked / "source" / "item").write_text("visible", encoding="utf-8")
+            nested_git = linked / "source" / "nested" / ".git"
+            nested_git.mkdir(parents=True)
+            (nested_git / "config").write_text("private-metadata", encoding="utf-8")
+            with patch("builtins.print"):
+                vendor.sync(ROOT, state, f"v{handoffctl.COORDINATOR_VERSION}", "1" * 40)
+            cli = [sys.executable, str(state / "tools/handoffctl.py")]
+            initialized = subprocess.run(  # noqa: S603
+                [
+                    *cli,
+                    "init",
+                    "--state-repository",
+                    "owner/state",
+                    "--product-repository",
+                    "owner/product",
+                    "--project-name",
+                    "fixture",
+                    "--project-title",
+                    "Fixture",
+                    "--backend",
+                    "git",
+                ],
+                cwd=state,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(0, initialized.returncode, initialized.stdout + initialized.stderr)
+            runtime = state / ".runtime"
+            runtime.mkdir(exist_ok=True)
+            (runtime / "config.json").write_text(
+                json.dumps(
+                    {
+                        "projects_root": str(base),
+                        "product_worktree": "product",
+                        "github_repository": "owner/product",
+                        "push_enabled": False,
+                    }
+                )
+            )
+            spec = json.loads((ROOT / "examples/task-specs/AR-0070.json").read_text())
+            spec["spec_ref"] = "spec.json"
+            (state / "spec.json").write_text(json.dumps(spec))
+            envelope = {
+                "schema_version": 2,
+                "envelope_id": "AR-0001-e1",
+                "envelope_revision": 1,
+                "task": "AR-0001",
+                "task_revision": 1,
+                "spec_ref": "spec.json",
+                "spec_revision": 1,
+                "outputs": [{"id": "output", "description": "bounded output"}],
+                "non_goals": ["preserve restrictions"],
+                "path_scope": {"read": ["product:source"], "write": ["product:source"]},
+                "command_classes": {
+                    "network-only": {"allowed": True, "timeout_seconds": 60},
+                    "git-publication": {"allowed": True, "timeout_seconds": 60},
+                },
+                "capabilities": {"network": {"allowed": True}, "git_metadata": {"allowed": True}},
+                "evidence": [{"id": "tests", "class": "contract-test", "required": True}],
+                "stop_conditions": [{"id": "scope", "kind": "deny"}],
+            }
+            meta = {
+                "schema_version": 1,
+                "id": "AR-0001",
+                "title": "Fixture task",
+                "status": "in_progress",
+                "priority": "P1",
+                "summary": "Fixture.",
+                "next_action": "Test network admission.",
+                "task_revision": 1,
+                "updated_at": "2026-09-03T20:00:00+00:00",
+                "owner": "fixture-worker",
+                "claim_expires": "2099-01-01T00:00:00+00:00",
+                "worktree_key": "linked",
+                "branch": "selected",
+                "plan": "",
+                "depends_on": [],
+                "spec_ref": "spec.json",
+                "spec_revision": 1,
+                "execution_envelope_ref": "envelopes/AR-0001-e1.json",
+                "execution_envelope_revision": 1,
+                "execution_envelope_task_revision": 1,
+                "execution_envelope_digest": execution_envelope.canonical_digest(envelope),
+                "execution_envelope": envelope,
+            }
+            tasks = state / "tasks"
+            tasks.mkdir(exist_ok=True)
+            handoffctl.write_task(tasks / "AR-0001.md", meta, "# Fixture\n")
+            (state / "envelopes").mkdir(exist_ok=True)
+            (state / "envelopes/AR-0001-e1.json").write_text(json.dumps(envelope))
+            subprocess.run(["git", "-C", str(state), "add", "."], check=True)  # noqa: S603, S607
+            subprocess.run(["git", "-C", str(state), "commit", "-qm", "fixture"], check=True)  # noqa: S603, S607
+            (product / ".git").chmod(0o770)
+            observations = base / "observations"
+            observations.mkdir()
+            (observations / "gh").write_text("#!/bin/sh\nprintf '[]\\n'\n")
+            (observations / "gh").chmod(0o755)
+            head = subprocess.check_output(  # noqa: S603
+                ["/usr/bin/git", "-C", str(product), "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(  # noqa: S603
+                [
+                    "/usr/bin/git",
+                    "-C",
+                    str(product),
+                    "update-ref",
+                    "refs/remotes/origin/main",
+                    head,
+                ],
+                check=True,
+            )
+            git_wrapper = observations / "git"
+            git_wrapper.write_text(
+                "#!/bin/sh\n"
+                'if [ "$3" = ls-remote ]; then\n'
+                f"  printf '{head}\\trefs/heads/main\\n'; exit 0\n"
+                "fi\n"
+                'exec /usr/bin/git "$@"\n'
+            )
+            git_wrapper.chmod(0o755)
+            environment = {
+                **os.environ,
+                "PATH": str(observations) + os.pathsep + os.environ["PATH"],
+            }
+            command = [
+                *cli,
+                "run",
+                "--owner",
+                "fixture-worker",
+                "--timeout-seconds",
+                "60",
+                "--command-class",
+                "network-only",
+                "--authorize-external-side-effects",
+                "AR-0001",
+                "--",
+                "sh",
+                "-c",
+                "test ! -e /worktree/product/source/nested/.git/config "
+                "&& test ! -e /worktree/product/source/item && test ! -e /worktree/product/.git",
+            ]
+            result = subprocess.run(  # noqa: S603
+                command, cwd=state, env=environment, capture_output=True, text=True, timeout=90
+            )
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            task, _ = handoffctl.read_task(tasks / "AR-0001.md")
+            self.assertNotIn("execution_reservation", task)
+            rejected = subprocess.run(  # noqa: S603
+                [
+                    *cli,
+                    "run",
+                    "--owner",
+                    "fixture-worker",
+                    "--timeout-seconds",
+                    "60",
+                    "--command-class",
+                    "git-publication",
+                    "--scope-path",
+                    "product:source",
+                    "--authorize-external-side-effects",
+                    "AR-0001",
+                    "--",
+                    "true",
+                ],
+                cwd=state,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            self.assertNotEqual(0, rejected.returncode)
+            self.assertNotIn("execution_reservation", handoffctl.read_task(tasks / "AR-0001.md")[0])
+
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                listener.settimeout(4)
+                port = listener.getsockname()[1]
+                descendant = subprocess.run(  # noqa: S603
+                    [
+                        *cli,
+                        "run",
+                        "--owner",
+                        "fixture-worker",
+                        "--timeout-seconds",
+                        "10",
+                        "--command-class",
+                        "network-only",
+                        "--authorize-external-side-effects",
+                        "AR-0001",
+                        "--",
+                        "sh",
+                        "-c",
+                        "setsid sh -c 'sleep 2; curl -s http://127.0.0.1:"
+                        f"{port}' >/dev/null 2>&1 & echo started",
+                    ],
+                    cwd=state,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(0, descendant.returncode, descendant.stdout + descendant.stderr)
+                self.assertIn("started", descendant.stdout.splitlines())
+                with self.assertRaises(TimeoutError):
+                    listener.accept()
 
 
 if __name__ == "__main__":

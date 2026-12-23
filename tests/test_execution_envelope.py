@@ -213,6 +213,70 @@ class ExecutionEnvelopeTests(unittest.TestCase):
         self.assertFalse(forbidden.allowed)
         self.assertEqual("COMMAND_CLASS_DENIED", forbidden.code)
 
+    def test_network_only_requires_capability_authorization_and_owner(self) -> None:
+        value = envelope()
+        value["schema_version"] = 2
+        value["capabilities"] = {"git_metadata": {"allowed": False}, "network": {"allowed": True}}
+        classes = cast(dict[str, dict[str, object]], value["command_classes"])
+        classes["network-only"] = {"allowed": True}
+        meta = self.meta()
+        meta["execution_envelope"] = value
+        meta["execution_envelope_digest"] = canonical_digest(value)
+        self.assertEqual([], errors(value))
+        self.assertEqual(
+            "EXTERNAL_SIDE_EFFECT_AUTHORIZATION_REQUIRED",
+            preflight(meta, "worker", "network-only", [], self.worktree).code,
+        )
+        self.assertTrue(preflight(meta, "worker", "network-only", [], self.worktree, True).allowed)
+        value["path_scope"] = {"read": ["product-root"], "write": ["src"]}
+        meta["execution_envelope_digest"] = canonical_digest(value)
+        self.assertTrue(preflight(meta, "worker", "network-only", [], self.worktree, True).allowed)
+        value["path_scope"] = {"read": ["src"], "write": ["src"]}
+        meta["execution_envelope_digest"] = canonical_digest(value)
+        self.assertEqual(
+            "OWNER_CLAIM_REQUIRED",
+            preflight(meta, "other", "network-only", [], self.worktree, True).code,
+        )
+        self.assertEqual(
+            "PATH_OUTSIDE_SCOPE",
+            preflight(meta, "worker", "network-only", ["../escape"], self.worktree, True).code,
+        )
+        self.assertEqual(
+            "PATH_OUTSIDE_SCOPE",
+            preflight(meta, "worker", "network-only", ["src"], self.worktree, True).code,
+        )
+        value["path_scope"] = {"read": ["product:.git/config"], "write": ["src"]}
+        meta["execution_envelope_digest"] = canonical_digest(value)
+        self.assertEqual(
+            "ENVELOPE_INVALID",
+            preflight(meta, "worker", "network-only", [], self.worktree, True).code,
+        )
+        value["path_scope"] = {"read": ["src"], "write": ["src"]}
+        value["capabilities"] = {"git_metadata": {"allowed": False}, "network": {"allowed": False}}
+        meta["execution_envelope_digest"] = canonical_digest(value)
+        self.assertEqual(
+            "NETWORK_CAPABILITY_DENIED",
+            preflight(meta, "worker", "network-only", [], self.worktree, True).code,
+        )
+        self.assertEqual(
+            "NETWORK_CAPABILITY_DENIED",
+            preflight(meta, "worker", "network-only", [], self.worktree).code,
+        )
+
+    def test_network_only_requires_its_own_explicit_class_grant(self) -> None:
+        value = envelope()
+        value["schema_version"] = 2
+        value["capabilities"] = {"git_metadata": {"allowed": True}, "network": {"allowed": True}}
+        classes = cast(dict[str, dict[str, object]], value["command_classes"])
+        classes["git-publication"] = {"allowed": True}
+        meta = self.meta()
+        meta["execution_envelope"] = value
+        meta["execution_envelope_digest"] = canonical_digest(value)
+        self.assertEqual(
+            "COMMAND_CLASS_DENIED",
+            preflight(meta, "worker", "network-only", [], self.worktree, True).code,
+        )
+
     def test_publication_requires_versioned_metadata_network_and_invocation_authorization(
         self,
     ) -> None:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -106,6 +107,31 @@ class ExecutionEnvelopeHandoffctlCoverageTest(unittest.TestCase):
                 CORE.assert_invocation_worktree(
                     {"id": "AR-0001", "worktree_key": "product", "branch": "feature/live"}
                 )
+
+    def test_network_only_mount_admission_omits_git_and_writes(self) -> None:
+        product = self.root / "product"
+        (product / "src").mkdir(parents=True)
+        (product / ".git").write_text("gitdir: unavailable", encoding="utf-8")
+        descriptor = os.open(product, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            args = argparse.Namespace(
+                command_class="network-only",
+                scope_path=[],
+                source_root=None,
+                authorize_external_side_effects=True,
+            )
+            envelope = {
+                "path_scope": {"read": ["product:src"], "write": ["product:src"]},
+                "capabilities": {"git_metadata": {"allowed": True}, "network": {"allowed": True}},
+                "command_classes": {"network-only": {"allowed": True}},
+            }
+            CORE.prepare_envelope_mounts(args, envelope, Path(f"/proc/self/fd/{descriptor}"), None)
+            self.assertFalse(args._envelope_git_metadata)
+            self.assertTrue(args._envelope_network)
+            self.assertEqual([], args._envelope_write_scope)
+            self.assertEqual([], args._envelope_read_scope)
+        finally:
+            os.close(descriptor)
 
     def test_sandbox_builds_only_present_runtime_mounts_and_preserves_mount_modes(self) -> None:
         """A private sandbox delegates all source mounts to descriptor binding."""

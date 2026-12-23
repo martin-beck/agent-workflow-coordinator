@@ -167,7 +167,7 @@
                 "owner": {"type": "string", "minLength": 1, "maxLength": 128},
                 "task_revision": {"type": "integer", "minimum": 1},
                 "envelope_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-                "command_class": {"enum": ["read", "test", "source-write", "git-publication"]},
+                "command_class": {"enum": ["read", "test", "source-write", "git-publication", "network-only"]},
                 "scope_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
                 "argv_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                 "expires_at": {"type": "string", "format": "date-time"},

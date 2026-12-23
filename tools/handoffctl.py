@@ -4134,7 +4134,9 @@ def execution_preflight(args: argparse.Namespace) -> tuple[bool, str, str, float
 def prepare_envelope_mounts(
     args: argparse.Namespace, envelope: dict[str, Any], worktree: Path, worktree_context: Any
 ) -> dict[str, Any]:
-    mount_scope = list(envelope["path_scope"]["read"])
+    mount_scope = (
+        [] if args.command_class == "network-only" else list(envelope["path_scope"]["read"])
+    )
     git_metadata = (
         args.command_class == "git-publication"
         and execution_envelope.publication_metadata_allowed(envelope)
@@ -4161,7 +4163,9 @@ def prepare_envelope_mounts(
     args._envelope_write_scope = (
         list(args.scope_path) if args.command_class in {"source-write", "git-publication"} else []
     )
-    args._envelope_read_scope = list(envelope["path_scope"]["read"])
+    args._envelope_read_scope = (
+        [] if args.command_class == "network-only" else list(envelope["path_scope"]["read"])
+    )
     args._envelope_state_root = str(ROOT)
     args._envelope_source_root = str(source_root) if source_root else None
     args._envelope_git_metadata = git_metadata

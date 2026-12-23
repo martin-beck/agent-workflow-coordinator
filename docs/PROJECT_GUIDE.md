@@ -210,9 +210,18 @@ its subprocess, and strict cross-host fencing still requires a target-side gatew
 
 
 Execution envelopes are offline by default. A version-2 envelope may explicitly grant the
-`git_metadata` and `network` capabilities, but only `git-publication` may use them. The network
-capability also requires the invocation flag `--authorize-external-side-effects`; the sandbox then
-mounts only the admitted worktree metadata (`.git`) read-only and shares the caller's network.
+`git_metadata` and `network` capabilities. Only `git-publication` may use Git metadata; the
+`network-only` class may use network without mounting any project, state, or source paths, except
+the trusted credential helper when explicitly requested. It rejects declared scope paths.
+Both network classes require the
+network capability and explicit invocation authorization. Network access is not destination
+restricted. Arbitrary network commands can publish or transmit data without Git metadata, so a
+`network-only` grant is an explicit grant of those external effects, not a way to enforce a
+publication or destination restriction. Grant it only to trusted commands with authorized inputs
+and credentials. A network-only sandbox has a private PID namespace so detached descendants do
+not outlive the invocation. For
+`git-publication`, the sandbox mounts admitted worktree metadata (`.git`) read-only. Both
+classes share the caller's network only with `--authorize-external-side-effects`.
 Credential-helper publication runs from `/worktree/product`; other commands retain `/worktree` as
 their working directory, including legacy unqualified paths. In credential-helper publication,
 unqualified product scopes are mounted relative to that product working directory; explicitly
@@ -270,7 +279,7 @@ credential descriptor with `--credential-fd N`. The command must enter through
 inside the ephemeral sandbox and then execs the requested publication command. The descriptor number
 and command argv are recorded, but credential bytes never enter argv, environment, task records,
 evidence, or subprocess output. The option is rejected for every command class except authorized
-`git-publication`, and the helper fails closed on missing or unsuccessful login.
+`git-publication` or `network-only`, and the helper fails closed on missing or unsuccessful login.
 
 Restore a verified checkpoint only from a clean descendant product checkout:
 
