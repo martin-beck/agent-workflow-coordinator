@@ -457,6 +457,30 @@ class SQLiteStorageTest(unittest.TestCase):
                 self.assertEqual(first, prefix)
                 self.assertEqual(1, len(suffix))
 
+    def test_event_history_keeps_exact_unicode_boundary_for_large_suffix(self) -> None:
+        from tools.private_history import sqlite_event_history
+
+        at = "2026-01-01T00:00:00Z"
+        description = "description with ä and a matching fragment\n"
+        body = description
+        events = []
+        expected = []
+        for revision in range(1, 2001):
+            note = f"entry {revision} ä " + "x" * 120
+            previous = body
+            body = CORE._transition_note(body, note, at)
+            expected.append(body[len(previous) :])
+            events.append((revision, at, note, "update"))
+        prefix, entries = sqlite_event_history(body, len(events), events)
+        self.assertEqual(description, prefix)
+        self.assertEqual(expected, entries)
+
+        truncated = body[:-1]
+        self.assertEqual((truncated, []), sqlite_event_history(truncated, len(events), events))
+        self.assertEqual((body, []), sqlite_event_history(body, len(events) + 1, events))
+        longer_event = [(1, at, "x" * (len(body) + 1), "update")]
+        self.assertEqual((body, []), sqlite_event_history(body, 1, longer_event))
+
     def test_redacted_history_remains_an_unverified_boundary(self) -> None:
         from tools.private_history import sqlite_event_history, sqlite_task_projection
 
