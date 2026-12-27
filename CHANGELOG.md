@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.28 - 2026-12-27
+
+- Avoid quadratic copying when projecting long SQLite event histories while
+  preserving history validation and redaction behavior.
+
 ## 0.7.27 - 2026-12-23
 
 - Support checkpoint and recovery validation of linked worktrees owned by
